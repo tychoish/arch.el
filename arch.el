@@ -513,8 +513,12 @@ If REQUIRE-SUCCESS is non-nil, return nil when the command exits non-zero."
   "Major mode for Arch Linux package installation and build output buffers.
 Derived from `compilation-mode' with `recompile' disabled so that successive
 commands accumulate output in the buffer."
-  (setq-local compilation-scroll-output t)
+  (setq-local compilation-scroll-output nil)
+  (setq-local header-line-format '(:eval (or arch--worker-status "Idle")))
   (setq-local buffer-read-only t))
+
+(defvar-local arch--worker-status nil
+  "Description of the active package operation.")
 
 (defun arch--signal-name (sig-num)
   "Return human-readable signal name string for SIG-NUM."
@@ -566,14 +570,21 @@ commands accumulate output in the buffer."
              proc)
         (with-current-buffer buf
           (setq default-directory target)
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (insert (propertize (format "\n=== [%s] $ %s ===\n"
+          (let ((inhibit-read-only t)
+                (following (seq-filter (lambda (win) (= (window-point win) (point-max)))
+                                       (get-buffer-window-list buf nil t))))
+            (save-excursion
+              (goto-char (point-max))
+              (insert (propertize (format "\n=== [%s] $ %s ===\n"
                                         (format-time-string "%Y-%m-%d %H:%M:%S")
                                         (mapconcat #'identity args " "))
-                                'face 'bold))))
+                                'face 'bold)))
+            (dolist (win following) (set-window-point win (point-max)))))
         (setq proc (make-process :name "arch-worker" :buffer buf :command args
                                  :filter #'arch--pkg-filter :sentinel #'arch--pkg-sentinel))
+        (with-current-buffer buf
+          (setq arch--worker-status (mapconcat #'shell-quote-argument args " "))
+          (force-mode-line-update))
         (set-process-query-on-exit-flag proc nil)
         (process-put proc 'arch-worker t)
         (process-put proc 'arch-op op)
@@ -589,7 +600,11 @@ and build-percentage output), and auto-scrolling displaying windows."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (let ((inhibit-read-only t)
-              (moving (= (point) (process-mark proc))))
+              (moving (= (point) (process-mark proc)))
+              (following (seq-filter
+                          (lambda (win)
+                            (= (window-point win) (marker-position (process-mark proc))))
+                          (get-buffer-window-list buf nil t))))
           (save-excursion
             (let ((start (marker-position (process-mark proc))))
               (goto-char start)
@@ -599,11 +614,8 @@ and build-percentage output), and auto-scrolling displaying windows."
           (set-marker (process-mark proc) (point-max))
           (when moving
             (goto-char (point-max)))
-          (dolist (win (get-buffer-window-list buf nil t))
-            (when (or moving
-                      (= (window-point win) (marker-position (process-mark proc)))
-                      compilation-scroll-output)
-              (set-window-point win (point-max)))))))))
+          (dolist (win following)
+            (set-window-point win (point-max))))))))
 
 (defun arch--pkg-sentinel (proc event)
   "Append completion notice for PROC and run post-operation hooks."
@@ -613,7 +625,13 @@ and build-percentage output), and auto-scrolling displaying windows."
     (when (and buf (buffer-live-p buf))
       (with-current-buffer buf
         (let ((inhibit-read-only t)
+              (following (seq-filter (lambda (win) (= (window-point win) (point-max)))
+                                     (get-buffer-window-list buf nil t)))
               (time-str (format-time-string "%Y-%m-%d %H:%M:%S")))
+          (when (memq status '(exit signal))
+            (setq arch--worker-status nil)
+            (force-mode-line-update))
+          (save-excursion
           (goto-char (point-max))
           (pcase status
             ('exit
@@ -636,9 +654,9 @@ and build-percentage output), and auto-scrolling displaying windows."
             (_
              (insert (propertize (format "\n[Process %s: %s at %s]\n"
                                          (process-name proc) (string-trim event) time-str)
-                                 'face 'font-lock-comment-face))))
+                                 'face 'font-lock-comment-face)))))
           (set-marker (process-mark proc) (point-max))
-          (dolist (win (get-buffer-window-list buf nil t))
+          (dolist (win following)
             (set-window-point win (point-max)))))))
   (condition-case err
       (when-let* (((and (eq (process-status proc) 'exit)

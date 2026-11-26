@@ -850,7 +850,7 @@ over a window showing a progress buffer, even though both are eligible."
           (arch-install-mode)
           (should (derived-mode-p 'compilation-mode))
           (should (derived-mode-p 'arch-install-mode))
-          (should (eq compilation-scroll-output t))
+          (should-not compilation-scroll-output)
           (should buffer-read-only))
       (kill-buffer buf))))
 
@@ -1144,6 +1144,22 @@ output does."
           (with-current-buffer buf
             (should (string-match-p "first.*second.*third" (replace-regexp-in-string "\n" " " (buffer-string))))
             (should (equal default-directory (expand-file-name "~/")))))
+      (when-let* ((proc (get-buffer-process buf))) (delete-process proc))
+      (kill-buffer buf))))
+
+(ert-deftest arch-test-worker-shows-command-and-preserves-point ()
+  "The worker identifies its command and preserves a reader's position."
+  (let ((arch--worker-queue nil) (arch-bury-progress-buffers t)
+        (buf (arch--worker-buffer)))
+    (unwind-protect
+        (let ((proc (arch--worker-run '("sh" "-c" "sleep 0.2; echo done"))))
+          (with-current-buffer buf
+            (should (string-match-p "sleep" arch--worker-status))
+            (goto-char (point-min)))
+          (while (process-live-p proc) (accept-process-output proc 0.1))
+          (with-current-buffer buf
+            (should (= (point) (point-min)))
+            (should-not arch--worker-status)))
       (when-let* ((proc (get-buffer-process buf))) (delete-process proc))
       (kill-buffer buf))))
 
