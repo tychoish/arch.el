@@ -56,11 +56,11 @@
   remove-fn       ; (fn pkg-name)
   upgrade-fn      ; (fn pkg-name) — nil means unsupported
   upgrade-all-fn  ; (fn) — nil means unsupported
-  sync-fn
   aur-batch-fn    ; (fn pkg-names op) — helper installs/upgrades; nil = unsupported
   abs-install-fn  ; (fn pkg-name) — install/upgrade from source (clone/pull + build); nil = unsupported
   abs-rebuild-fn  ; (fn pkg-name) — rebuild from existing source clone; nil = unsupported
-  depgraph-fn)    ; (fn) → arch-depgraph; nil = unsupported
+  depgraph-fn     ; (fn) → arch-depgraph; nil = unsupported
+  sync-fn)
 
 (defvar arch--backends (make-hash-table :test #'equal)
   "Registry of arch backends keyed by name string.")
