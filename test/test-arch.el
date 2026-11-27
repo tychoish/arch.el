@@ -830,6 +830,22 @@ over a window showing a progress buffer, even though both are eligible."
           (should called))
       (kill-buffer buf))))
 
+(ert-deftest arch-test-upgrade-all-runs-full-pacman-upgrade ()
+  "The on-demand full upgrade refreshes databases and upgrades the system."
+  (let ((arch-default-backend "pacman") call)
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'arch--pkg-run)
+               (lambda (&rest args) (setq call args))))
+      (arch-upgrade-all)
+      (should (equal call
+                     '("pacman" ("sudo" "pacman" "--noconfirm" "--noprogressbar"
+                                  "--sync" "--refresh" "--sysupgrade")
+                                upgrade-all)))
+      (setq call nil)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+        (arch-upgrade-all)
+        (should-not call)))))
+
 (ert-deftest arch-test-bury-progress-buffers ()
   "When arch-bury-progress-buffers is t, progress buffer is buried rather than displayed."
   (let ((arch-bury-progress-buffers t)
