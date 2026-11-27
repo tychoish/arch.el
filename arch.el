@@ -30,6 +30,10 @@
 (require 'annotated-completing-read)
 (require 'compat)
 
+(autoload 'arch-upgrade-packages "arch-upgrade" nil t)
+(autoload 'arch-upgrade-group "arch-upgrade" nil t)
+(autoload 'arch-register-upgrade-package "arch-upgrade")
+
 ;;; Backend protocol
 
 (cl-defstruct (arch-backend (:constructor arch-backend--make) (:copier nil))
@@ -2297,6 +2301,8 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
    ["System"
     ("y"  "Sync databases (-Sy)"        arch-sync)
     ("h"  "Select host/backend"         arch-select-host)
+    ("P"  "Upgrade configured packages" arch-upgrade-packages)
+    ("G"  "Upgrade package group"       arch-upgrade-group)
     ("xf" "Force sync (-Syy)"           arch-sync-force)
     ("p"  "Upgrade installed (-Su)"     arch-upgrade-system)
     ("u"  "Full system upgrade"          arch-upgrade-all)

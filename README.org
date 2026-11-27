@@ -1,4 +1,4 @@
-#+TITLE: arch.el -- Arch Linux package management UI, package sets, and ELPA manager in Emacs
+#+TITLE: arch.el -- Arch and Debian package management in Emacs
 #+OPTIONS: toc:2 num:nil
 
 [[https://github.com/tychoish/arch.el/actions][https://github.com/tychoish/arch.el/actions/workflows/ci.yml/badge.svg]]
@@ -8,7 +8,7 @@
 :CUSTOM_ID: overview
 :END:
 
-=arch= is an ergonomic package management interface for Arch Linux and GNU Emacs. It integrates local system package administration, AUR helpers, reproducible YAML-based package sets, and an ELPA/MELPA manager with a unified user experience.
+=arch= is an ergonomic package management interface for Arch Linux, Debian systems, and GNU Emacs. It integrates local and TRAMP-based remote administration, AUR helpers, reproducible YAML-based package sets, and an ELPA/MELPA manager.
 
 Key capabilities:
 - *Pluggable Backend Registry*: Built-in support for =pacman= and =yay=, with extensible backend dispatch for search, installation, removal, and metadata queries.
@@ -30,6 +30,8 @@ Key capabilities:
 - [[#configuration][Configuration]]
   - [[#key-options--customization][Key Options & Customization]]
 - [[#core-workflows--examples][Core Workflows & Examples]]
+  - [[#local-and-remote-hosts][Local and Remote Hosts]]
+  - [[#upgrade-packages-and-groups][Upgrade Packages and Groups]]
   - [[#package-browsing-and-management][Package Browsing and Management]]
   - [[#aur-source-builds-and-rebuilds][AUR Source Builds and Rebuilds]]
   - [[#package-set-management][Package Set Management]]
@@ -197,6 +199,45 @@ Below is a complete ~use-package~ configuration block setting useful options wit
 :CUSTOM_ID: core-workflows--examples
 :END:
 
+** Local and Remote Hosts
+:PROPERTIES:
+:CUSTOM_ID: local-and-remote-hosts
+:END:
+
+Use =M-x arch-select-host= (or ~h~ in =arch-dispatch=) to choose a TRAMP directory and backend. An empty directory selects the local machine. Choose =pacman= for Arch or =apt= for Debian and Ubuntu. Selecting a target opens its package list; existing list, info, progress, and worker buffers retain their original host and backend. Queued commands also retain their target. Switching targets invalidates package metadata and dependency caches.
+
+#+BEGIN_SRC emacs-lisp
+(arch-select-host "/ssh:user@server:/" "apt")
+(arch-select-host "/ssh:archbox:/" "pacman")
+(arch-select-host nil "pacman")
+#+END_SRC
+
+TRAMP handles the connection and its authentication. Queries use =process-file= and asynchronous workers use Emacs file handlers. Commands and ABS builds execute on the target machine. =arch-abs-directory= defaults to =~/abs/= on that host; shell commands receive host-local paths. AUR helpers and =makepkg= must be available on the target when used. If a worker asks for a sudo password, use ~C-c C-i~ in its output buffer to send hidden input.
+
+The =apt= backend supports installed and available package lists, search, metadata, files, manual-install flags, marking, installation, removal, selected upgrades, package sets, and index refresh. Native apt autoremove simulation supplies orphan status. AUR and ABS commands report that they are unsupported on Debian. Full Debian upgrades refresh indexes and then run =apt-get dist-upgrade=, which can remove packages to resolve dependency changes; see the [[https://manpages.debian.org/bookworm/apt/apt-get.8.en.html][apt-get manual]].
+
+** Upgrade Packages and Groups
+:PROPERTIES:
+:CUSTOM_ID: upgrade-packages-and-groups
+:END:
+
+Configure a default list or named groups of installed packages. =arch-upgrade-packages= upgrades the default list; =arch-upgrade-group= selects a named group. Both run on demand, confirm the package count and target, and show a progress buffer. They rebuild listed AUR packages even when the installed version string has not changed, which is useful for development packages.
+
+#+BEGIN_SRC emacs-lisp
+(require 'arch-upgrade)
+(setq arch-upgrade-packages-list '("example-git" "another-package"))
+(setq arch-upgrade-package-groups
+      '((development . ("example-git" "another-git"))
+        (tools . ("tool-one" "tool-two"))))
+(arch-register-upgrade-package "another-package" "extra-git")
+#+END_SRC
+
+Groups run serially through one worker for the target host. AUR packages honor =arch-aur-install-method= (=abs= by default); other packages use the selected backend. Every listed package must already be installed. Repository packages use their existing indexes; perform a full system upgrade first when repository synchronization is needed, particularly on Arch, where partial upgrades are unsupported.
+
+In the progress buffer, ~p~ or ~SPC~ pauses before the next package, ~c~ continues, ~R~ retries the failed or cancelled package at point, ~k~ cancels the session, ~RET~ opens worker output, and ~q~ hides the window. A failed package pauses the driver so the failure can be inspected before continuing. Cancellation removes this session's queued work and interrupts its running process; other operations remain queued. The worker buffer shows the active command and preserves your scroll position while output arrives.
+
+Use =arch-upgrade-all= (~u~ in =arch-dispatch=) for a separate full system upgrade: =pacman -Syu= on Arch, or index refresh followed by =apt-get dist-upgrade= on Debian. Configured package upgrades and group selection are also available as ~P~ and ~G~ in =arch-dispatch=.
+
 ** Package Browsing and Management
 :PROPERTIES:
 :CUSTOM_ID: package-browsing-and-management
@@ -267,7 +308,8 @@ Invoke =M-x arch-dispatch= to view all top-level operations in an ergonomic popu
 - *Search*: ~s~ (Search), ~S~ (Search AUR)
 - *View*: ~l~ (List installed), ~fp~ (Find package), ~i~ (Package info), ~b~ (Switch buffer), ~ki~ (Kill buffers)
 - *Install*: ~xp~ (Install package)
-- *System*: ~y~ (Sync databases), ~xf~ (Force sync), ~p~ (Upgrade installed), ~u~ (Full upgrade), ~xa~ (Full upgrade with AUR skipped)
+- *System*: ~h~ (Select host/backend), ~y~ (Sync databases), ~xf~ (Force sync), ~p~ (Upgrade installed on Arch), ~u~ (Full system upgrade), ~xa~ (Full Arch upgrade with AUR skipped)
+- *Upgrade groups*: ~P~ (Configured packages), ~G~ (Select package group)
 
 * API Reference
 :PROPERTIES:
@@ -285,7 +327,7 @@ Invoke =M-x arch-dispatch= to view all top-level operations in an ergonomic popu
 | [[#arch-install][~arch-install~]]                                 | Command  | Install package via default backend with ACR completion             |
 | [[#arch-remove][~arch-remove~]]                                   | Command  | Remove package via default backend with ACR completion              |
 | [[#arch-upgrade][~arch-upgrade~]]                                 | Command  | Upgrade a specific package                                          |
-| [[#arch-upgrade-all][~arch-upgrade-all~]]                         | Command  | Upgrade all pacman-managed packages                                 |
+| [[#arch-upgrade-all][~arch-upgrade-all~]]                         | Command  | Full system upgrade through the selected backend                    |
 | [[#arch-upgrade-all-yay][~arch-upgrade-all-yay~]]                 | Command  | Upgrade pacman packages via AUR helper                              |
 | [[#arch-upgrade-system][~arch-upgrade-system~]]                   | Command  | Upgrade installed packages without syncing database (-Su)           |
 | [[#arch-abs-install][~arch-abs-install~]]                         | Command  | Install or upgrade package from AUR source repository               |
@@ -372,7 +414,7 @@ Prompt for a package and upgrade it via the default backend.
 :CUSTOM_ID: arch-upgrade-all
 :END:
 
-Perform a full system upgrade via the pacman backend (=pacman -Syu=).
+Perform a full system upgrade through the selected backend: =pacman -Syu= on Arch or =apt-get update= followed by =apt-get dist-upgrade= on Debian.
 
 ** arch-upgrade-all-yay
 :PROPERTIES:
