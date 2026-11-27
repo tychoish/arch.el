@@ -71,7 +71,7 @@ than a fully-specified path) signal a `user-error' when this is unset."
    (list (read-file-name "Export package set to: " (arch-sets--directory))))
   (let* ((packages (seq-map #'arch-sets--entry-to-alist (arch-explicit-packages)))
          (data (list (cons 'version arch-sets-format-version)
-                     (cons 'host (system-name))
+                     (cons 'host (or arch-host (system-name)))
                      (cons 'packages packages))))
     (with-temp-file file
       (insert (yaml-encode data) "\n"))
@@ -88,6 +88,7 @@ rather than treating an unknown/newer backend as an error."
   (let ((source (alist-get 'source entry)))
     (cond
      ((equal source "pacman") "pacman")
+     ((equal source "apt") (require 'arch-debian) "apt")
      ((equal source "aur") arch-aur-backend)
      ((equal source "db") (alist-get 'backend entry))
      (t nil))))
@@ -142,7 +143,8 @@ to review install status before installing anything."
 
 (defun arch-sets--installed-names ()
   "Return a hash table of every currently-installed package name."
-  (map-into (seq-map (lambda (p) (cons (arch-pkg-name p) t)) (arch--pacman-list))
+  (map-into (seq-map (lambda (p) (cons (arch-pkg-name p) t))
+                     (funcall (arch-backend-list-fn (arch--default-backend))))
             '(hash-table :test equal)))
 
 (defun arch-sets--entry-installed-p (entry installed)
@@ -259,9 +261,13 @@ Never installs anything on its own; use `arch-sets-install-at-point' or
 `arch-sets-install-missing' in the resulting buffer to do that."
   (interactive (list (read-file-name "Open package set: " (arch-sets--directory))))
   (let ((entries (arch-sets--parse-file-packages file))
-        (buf (get-buffer-create (format "*arch-set:%s*" (file-name-nondirectory file)))))
+        (host arch-host)
+        (backend arch-default-backend)
+        (buf (get-buffer-create
+              (arch--buffer-name (format "*arch-set:%s*" (file-name-nondirectory file))))))
     (with-current-buffer buf
       (arch-sets-mode)
+      (arch--set-buffer-context host backend)
       (setq arch-sets--file file)
       (setq arch-sets--entries entries)
       (arch-sets-refresh))

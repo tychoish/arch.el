@@ -29,7 +29,7 @@
 
 (when (or (getenv "EMACS_COVERAGE") (getenv "UNDERCOVER_FORCE"))
   (require 'undercover)
-  (undercover "lisp/*.el"
+  (undercover "arch*.el"
               (:report-format 'lcov)
               (:report-file (expand-file-name "coverage/lcov.info" test-helper-root))
               (:send-report nil)))

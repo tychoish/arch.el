@@ -27,6 +27,10 @@ jobs:
 
       - name: Lint Source Code
         uses: tychoish/elisp-ci/lint@main
+        with:
+          elpaish: true
 
       - name: Run Tests
         uses: tychoish/elisp-ci@main
+        with:
+          elpaish: true

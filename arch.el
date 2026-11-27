@@ -52,6 +52,7 @@
   remove-fn       ; (fn pkg-name)
   upgrade-fn      ; (fn pkg-name) — nil means unsupported
   upgrade-all-fn  ; (fn) — nil means unsupported
+  sync-fn
   aur-batch-fn    ; (fn pkg-names op) — helper installs/upgrades; nil = unsupported
   abs-install-fn  ; (fn pkg-name) — install/upgrade from source (clone/pull + build); nil = unsupported
   abs-rebuild-fn  ; (fn pkg-name) — rebuild from existing source clone; nil = unsupported
@@ -67,6 +68,68 @@
 (defvar arch-default-backend "pacman"
   "Name of the backend used when none is specified.")
 
+(defcustom arch-host nil
+  "TRAMP directory of the target host, or nil for the local system.
+For example, \"/ssh:user@host:/\".  Package buffers retain their target."
+  :type '(choice (const :tag "Local" nil) directory)
+  :group 'arch)
+
+(defun arch--target-directory (&optional directory)
+  "Resolve DIRECTORY on `arch-host', defaulting to its root directory."
+  (file-name-as-directory
+   (cond
+    ((and directory (file-remote-p directory)) directory)
+    (arch-host
+     (unless (file-remote-p arch-host)
+       (user-error "The target must be a TRAMP directory"))
+     (cond
+      ((null directory) arch-host)
+      ((file-name-absolute-p directory) (concat (file-remote-p arch-host) directory))
+      (t (expand-file-name directory arch-host))))
+    (t (expand-file-name (or directory "~/"))))))
+
+(defun arch--buffer-name (name)
+  "Qualify buffer NAME with the active host when remote."
+  (if arch-host
+      (concat (string-remove-suffix "*" name) " " arch-host "*")
+    name))
+
+(defun arch--set-buffer-context (host backend)
+  "Keep HOST and BACKEND as the current buffer's package context."
+  (setq-local arch-host host)
+  (setq-local arch-default-backend backend))
+
+(defun arch--init-list-buffer (host backend)
+  "Initialize a package list with HOST and BACKEND already selected."
+  (let ((arch-host host)
+        (arch-default-backend backend))
+    (arch-list-mode))
+  (arch--set-buffer-context host backend))
+
+;;;###autoload
+(defun arch-select-host (directory backend)
+  "Open the package list for target DIRECTORY and package BACKEND.
+An empty DIRECTORY selects the local system.  Existing package buffers
+retain their host and backend."
+  (interactive
+   (progn
+     (require 'arch-debian)
+     (list (read-string "TRAMP directory (empty for local): " arch-host)
+           (completing-read "Package backend: " (map-keys arch--backends) nil t
+                            nil nil arch-default-backend))))
+  (let ((host (unless (or (null directory) (string-empty-p directory))
+                (file-name-as-directory directory))))
+    (when (and host (not (file-remote-p host)))
+      (user-error "Use a TRAMP directory, such as /ssh:host:/"))
+    (when (equal backend "apt") (require 'arch-debian))
+    (unless (map-elt arch--backends backend)
+      (user-error "Unknown backend: %s" backend))
+    (set-default 'arch-host host)
+    (set-default 'arch-default-backend backend)
+    (let ((arch-host host)
+          (arch-default-backend backend))
+      (arch-list))))
+
 (defcustom arch-aur-backend "yay"
   "Name of the backend used for AUR search and upgrade-all operations.
 Change this to use an alternative AUR helper such as \"paru\"."
@@ -75,11 +138,14 @@ Change this to use an alternative AUR helper such as \"paru\"."
 
 (defun arch--default-backend ()
   "Return the default backend or signal a user error."
+  (when (equal arch-default-backend "apt") (require 'arch-debian))
   (or (map-elt arch--backends arch-default-backend)
       (user-error "No arch backend registered for %S" arch-default-backend)))
 
 (defun arch--aur-backend ()
   "Return the AUR backend or signal a user error."
+  (when (equal arch-default-backend "apt")
+    (user-error "The Debian backend does not support AUR operations"))
   (or (map-elt arch--backends arch-aur-backend)
       (user-error "AUR backend %S not registered" arch-aur-backend)))
 
@@ -153,7 +219,8 @@ Each function is called with no arguments."
   upgradeable-p ; boolean — upgrade available in sync db
   aur-p         ; boolean — foreign/AUR package (not in sync db)
   explicit-p    ; boolean — explicitly installed (not as a dependency)
-  required-by-p) ; boolean — required by other installed packages
+  required-by-p ; boolean — required by other installed packages
+  (orphan-p 'unknown))
 
 (defun arch--ensure-pkg (pkg)
   "Ensure PKG is an `arch-pkg' struct instance.
@@ -243,12 +310,23 @@ actually populated\".")
 (defvar arch--list-cache-timer nil
   "Pending timer for populating the cache for Arch list buffers.")
 
+(defvar arch--cache-context '(nil "pacman")
+  "Host and backend owning the current package caches.")
+
+(defun arch--ensure-context ()
+  "Invalidate cached state when changing host or backend."
+  (unless (equal arch--cache-context (list arch-host arch-default-backend))
+    (arch-cache-drop)
+    (setq arch--cache-context (list arch-host arch-default-backend))))
+
 (defun arch--cache-get (pkg-name)
   "Return cached info plist for PKG-NAME, or nil."
+  (arch--ensure-context)
   (map-elt arch--info-cache pkg-name))
 
 (defun arch--cache-put (pkg-name plist)
   "Store PLIST in the info cache under PKG-NAME."
+  (arch--ensure-context)
   (setf (map-elt arch--info-cache pkg-name) plist))
 
 ;;;###autoload
@@ -414,6 +492,7 @@ Excludes PKG itself from the resulting list."
 (defun arch-pacman-depgraph (&optional force)
   "Return the cached `arch-depgraph' for installed pacman packages.
 When FORCE is non-nil, rebuild the graph from `arch--info-cache'."
+  (arch--ensure-context)
   (arch-depgraph-get
    "pacman"
    (lambda ()
@@ -432,6 +511,7 @@ When FORCE is non-nil, rebuild the graph from `arch--info-cache'."
 
 (defun arch--populate-cache ()
   "Populate the package info cache via the current backend's populate-cache-fn."
+  (arch--ensure-context)
   (when arch--list-cache-timer
     (cancel-timer arch--list-cache-timer)
     (setq arch--list-cache-timer nil))
@@ -442,9 +522,14 @@ When FORCE is non-nil, rebuild the graph from `arch--info-cache'."
 
 (defun arch--cached-info (pkg-name)
   "Return info for PKG-NAME from cache, fetching via backend if absent."
-  (if-let* ((plist (arch--cache-get pkg-name)))
+  (if-let* ((plist (arch--cache-get pkg-name))
+            ((not (plist-get plist 'summary-only))))
       plist
     (when-let* ((plist (funcall (arch-backend-info-fn (arch--default-backend)) pkg-name)))
+      (when-let* ((summary (arch--cache-get pkg-name))
+                  ((plist-get summary 'summary-only)))
+        (setq plist (append plist summary))
+        (setq plist (plist-put plist 'summary-only nil)))
       (arch--cache-put pkg-name plist)
       plist)))
 
@@ -453,10 +538,12 @@ When FORCE is non-nil, rebuild the graph from `arch--info-cache'."
 (defun arch--run-sync (args &optional require-success)
   "Run ARGS synchronously and return stdout as a string.
 If REQUIRE-SUCCESS is non-nil, return nil when the command exits non-zero."
-  (with-temp-buffer
-    (let ((exit (apply #'call-process (car args) nil t nil (cdr args))))
-      (unless (and require-success (not (zerop exit)))
-        (buffer-string)))))
+  (let ((target (arch--target-directory)))
+    (with-temp-buffer
+      (let* ((default-directory target)
+             (exit (apply #'process-file "env" nil t nil "LC_ALL=C" args)))
+        (unless (and require-success (not (and (integerp exit) (zerop exit))))
+          (buffer-string))))))
 
 ;;; Install & output buffer mode
 
@@ -498,12 +585,21 @@ If REQUIRE-SUCCESS is non-nil, return nil when the command exits non-zero."
         (user-error "Process %s is not running" (process-name proc)))
     (user-error "No process in current buffer")))
 
+(defun arch-install-send-input (input)
+  "Send INPUT to the current worker without echoing it in the buffer."
+  (interactive (list (read-passwd "Worker input (hidden): ")))
+  (let ((process (get-buffer-process (current-buffer))))
+    (unless (and process (process-live-p process))
+      (user-error "No live process in this buffer"))
+    (process-send-string process (concat input "\n"))))
+
 (defvar-keymap arch-install-mode-map
   :doc "Keymap for `arch-install-mode'."
   :parent compilation-mode-map
   "g"       #'arch-install-recompile-disabled
   "C-c C-k" #'arch-install-kill-process
   "C-c C-c" #'arch-install-interrupt-process
+  "C-c C-i" #'arch-install-send-input
   "C-c C-z" #'arch-install-stop-process
   "k"       #'arch-install-kill-process
   "b"       #'arch-switch-to-buffer
@@ -545,22 +641,33 @@ commands accumulate output in the buffer."
 
 (defvar arch--worker-queue nil "Pending package operations in execution order.")
 
+(defvar arch--operation-callback nil
+  "Completion callback dynamically supplied by an operation driver.")
+
 (defun arch--worker-buffer ()
   "Return the shared package operation buffer."
-  (get-buffer-create arch--worker-buffer-name))
+  (get-buffer-create (arch--buffer-name arch--worker-buffer-name)))
 
 (defun arch--pkg-run (pkg-name args &optional op pkg directory)
   "Queue ARGS for PKG-NAME with OP, PKG and DIRECTORY."
   (arch--worker-run args op (or pkg pkg-name) directory))
 
-(defun arch--worker-run (args &optional op pkgs directory)
-  "Run or queue ARGS with OP, PKGS, and DIRECTORY in the worker buffer."
-  (let* ((buf (arch--worker-buffer))
+(defun arch--worker-run (args &optional op pkgs directory callback context)
+  "Run or queue ARGS with OP, PKGS, and DIRECTORY in the worker buffer.
+CALLBACK receives the finished process.  CONTEXT captures the host and
+backend so queued commands cannot be redirected by a later host change."
+  (let* ((context (or context (list arch-host arch-default-backend)))
+         (callback (or callback arch--operation-callback))
+         (arch-host (car context))
+         (arch-default-backend (cadr context))
+         (directory (arch--target-directory directory))
+         (buf (arch--worker-buffer))
          (running (get-buffer-process buf)))
     (if (and running (process-live-p running))
         (progn
           (setq arch--worker-queue
-                (nconc arch--worker-queue (list (list args op pkgs directory))))
+                (nconc arch--worker-queue
+                       (list (list args op pkgs directory callback context))))
           (message "Queued arch operation: %s" (mapconcat #'identity args " "))
           nil)
       (arch--init-install-buffer buf)
@@ -569,6 +676,7 @@ commands accumulate output in the buffer."
                                   (file-name-directory (directory-file-name target))))
              proc)
         (with-current-buffer buf
+          (arch--set-buffer-context (car context) (cadr context))
           (setq default-directory target)
           (let ((inhibit-read-only t)
                 (following (seq-filter (lambda (win) (= (window-point win) (point-max)))
@@ -581,7 +689,10 @@ commands accumulate output in the buffer."
                                 'face 'bold)))
             (dolist (win following) (set-window-point win (point-max)))))
         (setq proc (make-process :name "arch-worker" :buffer buf :command args
+                                 :file-handler t
                                  :filter #'arch--pkg-filter :sentinel #'arch--pkg-sentinel))
+        (unless (processp proc)
+          (error "File handler could not start package worker"))
         (with-current-buffer buf
           (setq arch--worker-status (mapconcat #'shell-quote-argument args " "))
           (force-mode-line-update))
@@ -589,6 +700,8 @@ commands accumulate output in the buffer."
         (process-put proc 'arch-worker t)
         (process-put proc 'arch-op op)
         (process-put proc 'arch-pkgs pkgs)
+        (process-put proc 'arch-callback callback)
+        (process-put proc 'arch-context context)
         (if arch-bury-progress-buffers (bury-buffer buf) (display-buffer buf))
         proc))))
 
@@ -632,59 +745,83 @@ and build-percentage output), and auto-scrolling displaying windows."
             (setq arch--worker-status nil)
             (force-mode-line-update))
           (save-excursion
-          (goto-char (point-max))
-          (pcase status
-            ('exit
-             (if (zerop exit-code)
-                 (insert (propertize (format "\n[Process %s finished successfully at %s]\n"
-                                             (process-name proc) time-str)
-                                     'face 'compilation-info))
-               (insert (propertize (format "\n[Process %s exited abnormally with code %d at %s]\n"
-                                           (process-name proc) exit-code time-str)
-                                   'face 'compilation-error))))
-            ('signal
-             (let ((sig-name (arch--signal-name exit-code)))
-               (insert (propertize (format "\n[Process %s terminated by signal %s (%d: %s) at %s]\n"
-                                           (process-name proc)
-                                           sig-name
-                                           exit-code
-                                           (string-trim event)
-                                           time-str)
-                                   'face 'compilation-error))))
-            (_
-             (insert (propertize (format "\n[Process %s: %s at %s]\n"
-                                         (process-name proc) (string-trim event) time-str)
-                                 'face 'font-lock-comment-face)))))
+            (goto-char (point-max))
+            (pcase status
+              ('exit
+               (if (zerop exit-code)
+                   (insert (propertize (format "\n[Process %s finished successfully at %s]\n"
+                                               (process-name proc) time-str)
+                                       'face 'compilation-info))
+                 (insert (propertize (format "\n[Process %s exited abnormally with code %d at %s]\n"
+                                             (process-name proc) exit-code time-str)
+                                     'face 'compilation-error))))
+              ('signal
+               (let ((sig-name (arch--signal-name exit-code)))
+                 (insert (propertize (format "\n[Process %s terminated by signal %s (%d: %s) at %s]\n"
+                                             (process-name proc)
+                                             sig-name
+                                             exit-code
+                                             (string-trim event)
+                                             time-str)
+                                     'face 'compilation-error))))
+              (_
+               (insert (propertize (format "\n[Process %s: %s at %s]\n"
+                                           (process-name proc) (string-trim event) time-str)
+                                   'face 'font-lock-comment-face)))))
           (set-marker (process-mark proc) (point-max))
           (dolist (win following)
             (set-window-point win (point-max)))))))
   (condition-case err
-      (when-let* (((and (eq (process-status proc) 'exit)
-                     (zerop (process-exit-status proc))))
-              (op (process-get proc 'arch-op))
-              (pkgs (or (process-get proc 'arch-pkgs) '(nil))))
-    (pcase op
-      ('install
-       (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
-         (dolist (pkg pkg-list)
-           (when pkg
-             (run-hook-with-args 'arch-after-install-hook (arch--ensure-pkg pkg))))))
-      ('upgrade
-       (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
-         (dolist (pkg pkg-list)
-           (when pkg
-             (run-hook-with-args 'arch-after-upgrade-hook (arch--ensure-pkg pkg))))))
-      ('remove
-       (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
-         (dolist (pkg pkg-list)
-           (when pkg
-             (run-hook-with-args 'arch-after-remove-hook (arch--ensure-pkg pkg))))))
-      ('upgrade-all
-       (run-hooks 'arch-after-upgrade-all-hook))))
+      (let* ((context (process-get proc 'arch-context))
+             (arch-host (if context (car context) arch-host))
+             (arch-default-backend (if context (cadr context) arch-default-backend)))
+        (when-let* (((and (eq (process-status proc) 'exit)
+                          (zerop (process-exit-status proc))))
+                    (op (process-get proc 'arch-op))
+                    (pkgs (or (process-get proc 'arch-pkgs) '(nil))))
+          (pcase op
+            ('install
+             (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
+               (dolist (pkg pkg-list)
+                 (when pkg
+                   (run-hook-with-args 'arch-after-install-hook (arch--ensure-pkg pkg))))))
+            ('upgrade
+             (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
+               (dolist (pkg pkg-list)
+                 (when pkg
+                   (run-hook-with-args 'arch-after-upgrade-hook (arch--ensure-pkg pkg))))))
+            ('remove
+             (let ((pkg-list (if (listp pkgs) pkgs (list pkgs))))
+               (dolist (pkg pkg-list)
+                 (when pkg
+                   (run-hook-with-args 'arch-after-remove-hook (arch--ensure-pkg pkg))))))
+            ('upgrade-all
+             (run-hooks 'arch-after-upgrade-all-hook)))))
     (error (message "Arch completion hook failed: %s" (error-message-string err))))
   (when (and (memq (process-status proc) '(exit signal))
              (process-get proc 'arch-worker) arch--worker-queue)
-    (apply #'arch--worker-run (pop arch--worker-queue))))
+    (arch--worker-next))
+  (when (memq (process-status proc) '(exit signal))
+    (when-let* ((callback (process-get proc 'arch-callback)))
+      (process-put proc 'arch-callback nil)
+      (condition-case err
+          (funcall callback proc)
+        (error (message "Arch worker callback failed: %s" (error-message-string err)))))))
+
+(defun arch--worker-next ()
+  "Start the next queued operation, reporting startup errors to its driver."
+  (when arch--worker-queue
+    (let ((operation (pop arch--worker-queue)))
+      (condition-case err
+          (apply #'arch--worker-run operation)
+        (error
+         (message "Arch worker could not start: %s" (error-message-string err))
+         (when-let* ((callback (nth 4 operation)))
+           (condition-case callback-error
+               (funcall callback nil)
+             (error (message "Arch worker callback failed: %s"
+                             (error-message-string callback-error)))))
+         (arch--worker-next))))))
 ;;; Parsers
 
 (defun arch--parse-search-output (output)
@@ -771,7 +908,9 @@ Lines not matching this format (warnings, blank lines) are skipped."
   (map-into
    (thread-last (split-string (concat (arch--run-sync (list "pacman" "--query" "--upgrades"))
                            "\n"
-                           (when (executable-find "yay")
+                           (when (let ((default-directory (arch--target-directory)))
+                                   (if arch-host (executable-find "yay" t)
+                                     (executable-find "yay")))
                              (arch--run-sync (list "yay" "--query" "--upgrades" "--aur") t))) "\n" t)
      (seq-filter (lambda (line) (string-match-p "^[^ ]+ [^ ]+ -> " line)))
      (seq-map (lambda (line) (cons (car (split-string line " " t)) t))))
@@ -912,21 +1051,30 @@ versions, so upgrading those requires rebuilding individually via
 
 ;;;###autoload
 (defun arch-sync ()
-  "Sync package databases (`pacman --sync --refresh')."
+  "Refresh package indexes through the selected backend."
   (interactive)
-  (arch--pkg-run "pacman" (list "sudo" "pacman" "--noconfirm" "--noprogressbar" "--sync" "--refresh")))
+  (funcall (or (arch-backend-sync-fn (arch--default-backend))
+               (user-error "Backend does not support index refresh"))))
 
 ;;;###autoload
 (defun arch-sync-force ()
-  "Force re-download of all package databases (`pacman -Syy')."
+  "Force index refresh through the selected backend when supported."
   (interactive)
-  (arch--pkg-run "pacman" (list "sudo" "pacman" "--noconfirm" "--noprogressbar"
-                                "--sync" "--refresh" "--refresh")))
+  (funcall (or (arch-backend-sync-fn (arch--default-backend))
+               (user-error "Backend does not support index refresh")) t))
+
+(defun arch--pacman-sync (&optional force)
+  "Refresh pacman indexes, forcing re-download when FORCE is non-nil."
+  (arch--pkg-run "pacman" (append '("sudo" "pacman" "--noconfirm" "--noprogressbar"
+                                           "--sync" "--refresh")
+                                    (when force '("--refresh")))))
 
 ;;;###autoload
 (defun arch-upgrade-system ()
   "Upgrade installed packages without syncing databases (`pacman -Su')."
   (interactive)
+  (when (equal arch-default-backend "apt")
+    (user-error "Use arch-upgrade-all for a full Debian upgrade"))
   (when (yes-or-no-p "Upgrade system without syncing databases? ")
     (arch--pkg-run "pacman"
                    (list "sudo" "pacman" "--noconfirm" "--noprogressbar"
@@ -935,14 +1083,14 @@ versions, so upgrading those requires rebuilding individually via
 
 ;;; AUR abs build
 
-(defcustom arch-abs-directory (expand-file-name "~/abs/")
+(defcustom arch-abs-directory "~/abs/"
   "Directory where AUR packages are cloned for building via makepkg."
   :type 'directory
   :group 'arch)
 
 (defun arch--aur-abs-pkg-dir (pkg-name)
   "Return the abs clone directory for PKG-NAME."
-  (expand-file-name pkg-name arch-abs-directory))
+  (expand-file-name pkg-name (arch--target-directory arch-abs-directory)))
 
 (defun arch--aur-abs-clone-url (pkg-name)
   "Return the AUR git URL for PKG-NAME."
@@ -957,18 +1105,19 @@ versions, so upgrading those requires rebuilding individually via
 (defun arch--aur-abs-install (pkg-name &optional pkg op)
   "Install PKG-NAME from AUR: clone to abs dir, then run makepkg -sfi.
 Registered as AUR backend's `abs-install-fn'; called via `arch-abs-install'."
-  (make-directory arch-abs-directory t)
+  (make-directory (arch--target-directory arch-abs-directory) t)
   (let* ((pkg-dir (arch--aur-abs-pkg-dir pkg-name))
+         (shell-dir (file-local-name pkg-dir))
          (fetch-cmd (if (file-directory-p pkg-dir)
-                        (format "git -C %s pull --quiet" (shell-quote-argument pkg-dir))
+                        (format "git -C %s pull --quiet" (shell-quote-argument shell-dir))
                       (format "git clone %s %s"
                               (shell-quote-argument (arch--aur-abs-clone-url pkg-name))
-                              (shell-quote-argument pkg-dir)))))
+                              (shell-quote-argument shell-dir)))))
     (arch--pkg-run pkg-name
                    (list "bash" "-c"
                          (format "%s && cd %s && makepkg --syncdeps --force --install --noconfirm --noprogressbar"
                                  fetch-cmd
-                                 (shell-quote-argument pkg-dir)))
+                                 (shell-quote-argument shell-dir)))
                    (or op arch--aur-operation 'install)
                    (or pkg pkg-name)
                    pkg-dir)))
@@ -982,7 +1131,7 @@ Registered as AUR backend's `abs-rebuild-fn'; called via `arch-abs-rebuild'."
     (arch--pkg-run pkg-name
                    (list "bash" "-c"
                          (format "cd %s && makepkg --syncdeps --force --install --noconfirm --noprogressbar"
-                                 (shell-quote-argument pkg-dir)))
+                                 (shell-quote-argument (file-local-name pkg-dir))))
                    'upgrade
                    (or pkg pkg-name)
                    pkg-dir)))
@@ -1127,21 +1276,17 @@ command to reinstall or upgrade an already-installed package."
                      (user-error "Backend %S does not support AUR-only search"
                                  (arch-backend-name backend)))))
         (funcall fn query))
-    (let ((seen (make-hash-table :test #'equal)))
-      (seq-filter
-       (lambda (pkg)
-         (unless (gethash (arch-pkg-name pkg) seen)
-           (puthash (arch-pkg-name pkg) t seen)))
-       (seq-mapcat (lambda (backend)
-                     (when-let* ((fn (arch-backend-search-fn backend)))
-                       (funcall fn query)))
-                   (map-values arch--backends))))))
+    (funcall (or (arch-backend-search-fn (arch--default-backend))
+                 (user-error "Backend does not support search")) query)))
 
 (defun arch--search-list (query aur-only)
   "Display results for QUERY in a package list; AUR-ONLY limits the search."
-  (let ((buf (get-buffer-create (if aur-only "*arch-aur-search*" "*arch-search*"))))
+  (let ((host arch-host)
+        (backend arch-default-backend)
+        (buf (get-buffer-create
+              (arch--buffer-name (if aur-only "*arch-aur-search*" "*arch-search*")))))
     (with-current-buffer buf
-      (arch-list-mode)
+      (arch--init-list-buffer host backend)
       (setq arch--list-backend (arch--default-backend)
             arch--list-search (cons query aur-only))
       (arch-list-refresh))
@@ -1164,6 +1309,7 @@ command to reinstall or upgrade an already-installed package."
   "ACR-select from all sync-DB packages and open arch-info.
 Annotation mirrors columns: [repo]  Stat  (version)  description."
   (interactive)
+  (arch--ensure-context)
   (unless arch--cache-populated-p
     (arch--populate-cache))
   (let* ((backend (arch--default-backend))
@@ -1208,7 +1354,7 @@ Annotation mirrors columns: [repo]  Stat  (version)  description."
 
 (defun arch--info-buffer-name (pkg-name)
   "Return the buffer name for PKG-NAME's info buffer."
-  (format "*arch-info<%s>*" pkg-name))
+  (arch--buffer-name (format "*arch-info<%s>*" pkg-name)))
 
 (defvar-local arch--info-package nil
   "Package name displayed in the current arch-info buffer.")
@@ -1281,7 +1427,8 @@ List items containing ': ' are single-quoted to avoid YAML mapping ambiguity."
   "Return non-nil if PKG-NAME is a foreign (AUR) package.
 Checked via `arch--foreign-packages', the same pacman `--query --foreign'
 lookup used by the package list view."
-  (and (map-elt (arch--foreign-packages) pkg-name) t))
+  (and (map-elt (funcall (or (arch-backend-foreign-fn (arch--default-backend))
+                             #'arch--foreign-packages)) pkg-name) t))
 
 (defun arch--info-render (pkg-name plist files)
   "Render PKG-NAME info from PLIST and FILES as YAML into the current buffer."
@@ -1330,13 +1477,16 @@ lookup used by the package list view."
 (defun arch-show-info (pkg-name &optional fallback)
   "Display detailed info for PKG-NAME in a read-only buffer."
   (interactive "sPackage name: ")
-  (let* ((backend (arch--default-backend))
+  (let* ((host arch-host)
+         (backend-name arch-default-backend)
+         (backend (arch--default-backend))
          (plist (or (arch--cached-info pkg-name) fallback
                     (user-error "No info found for package %S" pkg-name)))
          (files (funcall (arch-backend-files-fn backend) pkg-name))
          (buf-name (arch--info-buffer-name pkg-name)))
     (with-help-window buf-name
       (with-current-buffer standard-output
+        (arch--set-buffer-context host backend-name)
         (setq arch--info-package pkg-name)
         (setq arch--info-aur-p (or (equal (plist-get plist 'repository) "aur")
                                    (arch--pkg-aur-source-p pkg-name)))
@@ -1459,7 +1609,7 @@ BUF may be a buffer or a buffer name, per the `display-buffer-alist'
 condition-function contract."
   (let ((name (if (bufferp buf) (buffer-name buf) buf)))
     (or (string-match-p "^\\*arch:" name)
-        (equal name arch--worker-buffer-name))))
+        (string-prefix-p (string-remove-suffix "*" arch--worker-buffer-name) name))))
 
 (defun arch--info-buffer-p (buf)
   "Return non-nil if BUF is an *arch-info<...>* package info buffer.
@@ -1487,7 +1637,9 @@ non-dedicated window.  Never takes over the window showing
          (candidates (seq-remove
                      (lambda (w)
                        (or (window-dedicated-p w)
-                           (equal (buffer-name (window-buffer w)) arch--list-buffer-name)))
+                           (equal (buffer-name (window-buffer w)) arch--list-buffer-name)
+                           (with-current-buffer (window-buffer w)
+                             (derived-mode-p 'arch-list-mode))))
                      (window-list nil 'nomini))))
     (when-let* ((win (or (seq-find (lambda (w) (funcall same-kind-p (window-buffer w))) candidates)
                          (seq-find (lambda (w) (arch--transient-buffer-p (window-buffer w) nil)) candidates)
@@ -1508,7 +1660,8 @@ non-dedicated window.  Never takes over the window showing
 Used to group candidates in `arch-switch-to-buffer'."
   (let ((name (buffer-name buf)))
     (cond
-     ((equal name arch--list-buffer-name) "list")
+     ((or (equal name arch--list-buffer-name)
+          (with-current-buffer buf (derived-mode-p 'arch-list-mode))) "list")
      ((arch--info-buffer-p name) "info")
      ((arch--progress-buffer-p name nil) "compile")
      (t nil))))
@@ -1566,7 +1719,9 @@ Used to group candidates in `arch-switch-to-buffer'."
       (setf (arch-pkg-explicit-p pkg)
             (equal (plist-get plist 'install-reason) "Explicitly installed"))
       (setf (arch-pkg-required-by-p pkg)
-            (and req (not (equal req "None"))))))
+            (and req (not (equal req "None")))))
+    (when (plist-member plist 'orphan-p)
+      (setf (arch-pkg-orphan-p pkg) (plist-get plist 'orphan-p))))
   pkg)
 
 (defun arch--pkg-repo-display (pkg)
@@ -1691,6 +1846,7 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
 (defun arch-list-refresh ()
   "Refresh the arch package list buffer."
   (interactive)
+  (arch--ensure-context)
   (unless (or arch--cache-populated-p arch--list-cache-timer)
     (arch--populate-cache))
   (let* ((backend (or arch--list-backend (arch--default-backend)))
@@ -1728,7 +1884,9 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
 (defun arch--filter-explicit-p (pkg)       (arch-pkg-explicit-p pkg))
 (defun arch--filter-dep-p (pkg)            (not (arch-pkg-explicit-p pkg)))
 (defun arch--filter-orphan-p (pkg)
-  (and (not (arch-pkg-explicit-p pkg)) (not (arch-pkg-required-by-p pkg))))
+  (if (eq (arch-pkg-orphan-p pkg) 'unknown)
+      (and (not (arch-pkg-explicit-p pkg)) (not (arch-pkg-required-by-p pkg)))
+    (arch-pkg-orphan-p pkg)))
 (defun arch--filter-required-p (pkg)       (arch-pkg-required-by-p pkg))
 (defun arch--filter-not-installed-p (pkg)  (not (arch-pkg-installed-p pkg)))
 
@@ -1749,7 +1907,8 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
   (let ((source (current-buffer))
         (buf (generate-new-buffer (format "*arch-list: %s*" label))))
     (with-current-buffer buf
-      (arch-list-mode)
+      (arch--init-list-buffer (buffer-local-value 'arch-host source)
+                              (buffer-local-value 'arch-default-backend source))
       (setq arch--list-backend (buffer-local-value 'arch--list-backend source))
       (setq arch--list-search (buffer-local-value 'arch--list-search source))
       (setq arch--list-wide (buffer-local-value 'arch--list-wide source))
@@ -1799,16 +1958,19 @@ foreign package, classified the same way `arch--filter-explicit-p' and
 `arch--filter-aur-p' classify packages for the list view.  This is the
 one public accessor `arch-sets.el' uses to build an export; it does not
 reach into `arch--info-cache' or `arch-pkg' internals directly."
+  (arch--ensure-context)
   (unless arch--cache-populated-p
     (arch--populate-cache))
-  (let ((foreign (arch--foreign-packages))
-        (upgradeable (arch--upgradeable-packages)))
-    (thread-last (arch--pacman-list)
-      (seq-map (lambda (pkg) (arch--enrich-pkg pkg foreign upgradeable)))
-      (seq-filter #'arch--filter-explicit-p)
-      (seq-map (lambda (pkg)
-                 (cons (arch-pkg-name pkg)
-                       (if (arch-pkg-aur-p pkg) "aur" "pacman")))))))
+  (let* ((backend (arch--default-backend))
+         (foreign (funcall (arch-backend-foreign-fn backend)))
+         (upgradeable (funcall (arch-backend-upgradeable-fn backend))))
+    (thread-last (funcall (arch-backend-list-fn backend))
+                 (seq-map (lambda (pkg) (arch--enrich-pkg pkg foreign upgradeable)))
+                 (seq-filter #'arch--filter-explicit-p)
+                 (seq-map (lambda (pkg)
+                            (cons (arch-pkg-name pkg)
+                                  (if (arch-pkg-aur-p pkg) "aur"
+                                    (if (equal (arch-backend-name backend) "apt") "apt" "pacman"))))))))
 
 ;;; Package actions
 
@@ -1950,9 +2112,9 @@ reach into `arch--info-cache' or `arch-pkg' internals directly."
       (user-error "Some marked packages are not in this list"))
     (when (yes-or-no-p (format "Upgrade %d marked packages? " (length names)))
       (when official
-        (arch--worker-run (append '("sudo" "pacman" "--noconfirm" "--noprogressbar" "--sync")
-                                  (reverse official))
-                          'upgrade (reverse official)))
+        (let ((fn (or (arch-backend-upgrade-fn (or arch--list-backend (arch--default-backend)))
+                      (user-error "Backend does not support upgrades"))))
+          (seq-do fn (nreverse official))))
       (when aur (arch--aur-run (nreverse aur) 'upgrade)))))
 
 (defun arch-list-remove-marked ()
@@ -2134,9 +2296,10 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
     ("xp" "Install"  arch-install)]
    ["System"
     ("y"  "Sync databases (-Sy)"        arch-sync)
+    ("h"  "Select host/backend"         arch-select-host)
     ("xf" "Force sync (-Syy)"           arch-sync-force)
     ("p"  "Upgrade installed (-Su)"     arch-upgrade-system)
-    ("u"  "Full upgrade (pacman)"          arch-upgrade-all)
+    ("u"  "Full system upgrade"          arch-upgrade-all)
     ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)]])
 
 ;;; Top-level commands
@@ -2145,9 +2308,11 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
 (defun arch-list ()
   "Open the arch package list showing installed packages."
   (interactive)
-  (let ((buf (get-buffer-create arch--list-buffer-name)))
+  (let ((host arch-host)
+        (backend arch-default-backend)
+        (buf (get-buffer-create (arch--buffer-name arch--list-buffer-name))))
     (with-current-buffer buf
-      (arch-list-mode)
+      (arch--init-list-buffer host backend)
       (setq arch--list-backend (arch--default-backend))
       (arch-list-refresh))
     (pop-to-buffer buf)))
@@ -2182,6 +2347,7 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
   "Remove PKG-NAME via the default backend, selecting via ACR when interactive."
   (interactive
    (progn
+     (arch--ensure-context)
      (unless arch--cache-populated-p
        (arch--populate-cache))
      (list (annotated-completing-read
@@ -2204,9 +2370,10 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
   "Upgrade PKG-NAME via default backend, selecting via ACR when interactive."
   (interactive
    (progn
+     (arch--ensure-context)
      (unless arch--cache-populated-p
        (arch--populate-cache))
-     (let* ((upgradeable (or (map-keys (arch--upgradeable-packages))
+     (let* ((upgradeable (or (map-keys (funcall (arch-backend-upgradeable-fn (arch--default-backend))))
                              (user-error "No packages with available upgrades"))))
        (list (annotated-completing-read
               (seq-map (lambda (name)
@@ -2227,7 +2394,7 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
 
 ;;;###autoload
 (defun arch-upgrade-all ()
-  "Upgrade all packages via the default (pacman) backend."
+  "Upgrade the full system through the selected backend."
   (interactive)
   (when-let* ((fn (arch-backend-upgrade-all-fn (arch--default-backend)))
               ((yes-or-no-p "Upgrade all packages? ")))
@@ -2263,10 +2430,10 @@ individually via `arch-abs-install'."
   :remove-fn #'arch--pacman-remove
   :upgrade-fn #'arch--pacman-upgrade
   :upgrade-all-fn #'arch--pacman-upgrade-all
+  :sync-fn #'arch--pacman-sync
   :depgraph-fn    #'arch-pacman-depgraph))
 
-(when (executable-find "yay")
-  (arch-register-backend
+(arch-register-backend
    (arch-backend--make
     :name "yay"
     :label "yay (AUR)"
@@ -2287,8 +2454,9 @@ individually via `arch-abs-install'."
     :remove-fn #'arch--yay-remove
     :upgrade-fn #'arch--aur-abs-install
     :upgrade-all-fn #'arch--pacman-upgrade-all-warn-aur
+    :sync-fn #'arch--pacman-sync
     :abs-install-fn #'arch--aur-abs-install
-    :abs-rebuild-fn #'arch--aur-abs-rebuild)))
+    :abs-rebuild-fn #'arch--aur-abs-rebuild))
 
 (declare-function alert "alert")
 
@@ -2352,15 +2520,16 @@ Notifications enabled explicitly remain active after list buffers close."
 (defun arch--list-populate-cache ()
   "Populate the cache and refresh open Arch list buffers."
   (setq arch--list-cache-timer nil)
-  (arch--populate-cache)
   (seq-do (lambda (buffer)
             (with-current-buffer buffer
               (when (derived-mode-p 'arch-list-mode)
+                (arch--populate-cache)
                 (arch-list-refresh))))
           (buffer-list)))
 
 (defun arch--list-setup ()
   "Configure notifications and cache for `arch-list-mode'."
+  (arch--ensure-context)
   (when arch-list-populate-cache
     (if (> (hash-table-count arch--info-cache) 0)
         (arch--populate-cache)

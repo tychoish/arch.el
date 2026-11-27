@@ -1,0 +1,113 @@
+;;; test-arch-debian.el --- Debian backend tests -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Fixtures for dpkg and apt output; no package operations are executed.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'arch-debian)
+
+(ert-deftest arch-debian-installed-status-and-multiarch ()
+  (let ((packages (arch-debian--parse-installed
+                   "installed\tlibfoo:amd64\t1.2\tA library\nconfig-files\told\t1\tRemoved\n")))
+    (should (= (length packages) 1))
+    (should (equal (arch-pkg-name (car packages)) "libfoo:amd64"))
+    (should (arch-pkg-installed-p (car packages)))))
+
+(ert-deftest arch-debian-control-metadata ()
+  (let ((metadata (car (arch-debian--parse-control
+                       "Package: example\nVersion: 2\nDescription: Short summary\n Long body\nDepends: libc6 (>= 2)\nHomepage: https://example.org\n\n"))))
+    (should (equal (plist-get metadata 'name) "example"))
+    (should (equal (plist-get metadata 'description) "Short summary"))
+    (should (equal (plist-get metadata 'url) "https://example.org"))))
+
+(ert-deftest arch-debian-upgrades-exclude-new-dependencies ()
+  (cl-letf (((symbol-function 'arch-debian--query)
+             (lambda (&rest _)
+               "Inst existing [1] (2 Debian:stable [amd64])\nInst new (1 Debian:stable [amd64])\nConf existing (2)\n")))
+    (let ((upgrades (arch-debian--upgradeable)))
+      (should (map-elt upgrades "existing"))
+      (should-not (map-elt upgrades "new")))))
+
+(ert-deftest arch-debian-backend-does-not-query-pacman ()
+  (let ((arch-default-backend "apt")
+        (arch--cache-context '(nil "apt"))
+        (arch--info-cache (make-hash-table :test #'equal))
+        (arch--cache-populated-p nil)
+        (arch--list-cache-timer nil))
+    (cl-letf (((symbol-function 'arch-debian--query)
+               (lambda (&rest args)
+                 (pcase (car args)
+                   ("dpkg-query" "installed\texample\t1\tExample\n")
+                   ("apt-mark" "example\n")
+                   (_ ""))))
+              ((symbol-function 'arch--foreign-packages) (lambda () (ert-fail "pacman called"))))
+      (arch--populate-cache)
+      (should (equal (plist-get (arch--cache-get "example") 'install-reason)
+                     "Explicitly installed"))
+      (should-not (arch--package-aur-p "example")))))
+
+(ert-deftest arch-debian-mutations-use-apt ()
+  (let (captured)
+    (cl-letf (((symbol-function 'arch--worker-run)
+               (lambda (&rest args) (setq captured args))))
+      (arch-debian--upgrade "example")
+      (should (member "--only-upgrade" (car captured)))
+      (should (equal (cadr captured) 'upgrade))
+      (should (equal (nth 2 captured) "example"))
+      (arch-debian--upgrade-all)
+      (should (equal (car (car captured)) "sh"))
+      (should (string-match-p "update && .*dist-upgrade" (nth 2 (car captured)))))))
+
+(ert-deftest arch-debian-sync-uses-backend ()
+  (let ((arch-default-backend "apt") captured)
+    (cl-letf (((symbol-function 'arch--worker-run)
+               (lambda (&rest args) (setq captured args))))
+      (arch-sync)
+      (should (member "apt-get" (car captured)))
+      (should (member "update" (car captured))))))
+
+(ert-deftest arch-debian-required-auto-package-is-not-orphan ()
+  (let ((arch-default-backend "apt")
+        (arch--cache-context '(nil "apt"))
+        (arch--info-cache (make-hash-table :test #'equal))
+        (arch--list-cache-timer nil))
+    (cl-letf (((symbol-function 'arch-debian--query)
+               (lambda (&rest args)
+                 (pcase (car args)
+                   ("dpkg-query" "installed\tapp\t1\tApp\tlibfoo (>= 1)\ninstalled\tlibfoo\t1\tLibrary\t\ninstalled\tunused\t1\tUnused\t\n")
+                   ("apt-mark" "app\n")
+                   ("apt-get" "Remv unused [1]\n")
+                   (_ "")))))
+      (arch--populate-cache)
+      (let ((required (arch--enrich-pkg (arch-pkg--make :name "libfoo") nil nil))
+            (unused (arch--enrich-pkg (arch-pkg--make :name "unused") nil nil)))
+        (should (arch-pkg-required-by-p required))
+        (should-not (arch--filter-orphan-p required))
+        (should (arch--filter-orphan-p unused))))))
+
+(ert-deftest arch-debian-search-preserves-installed-status ()
+  (cl-letf (((symbol-function 'arch-debian--query)
+             (lambda (&rest args)
+               (if (equal (car args) "dpkg-query")
+                   "installed\texample\t1\tExample\n"
+                 "example - Example\nnew - New\n"))))
+    (let ((packages (arch-debian--search "example")))
+      (should (arch-pkg-installed-p (car packages)))
+      (should-not (arch-pkg-installed-p (cadr packages))))))
+
+(ert-deftest arch-debian-simulation-matches-native-multiarch ()
+  (cl-letf (((symbol-function 'arch-debian--query)
+             (lambda (&rest args)
+               (pcase (car args)
+                 ("dpkg-query" "installed\tlibfoo:amd64\t1\tLibrary\n")
+                 ("dpkg" "amd64\n")
+                 (_ "Inst libfoo [1] (2 Debian)\n")))))
+    (let ((upgrades (arch-debian--upgradeable)))
+      (should (map-elt upgrades "libfoo:amd64"))
+      (should-not (map-elt upgrades "libfoo")))))
+
+(provide 'test-arch-debian)
+;;; test-arch-debian.el ends here
