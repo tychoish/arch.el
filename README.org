@@ -18,6 +18,27 @@ Key capabilities:
 - *Integrated ELPA Manager*: Mirror the =arch= tabulated-list interface for GNU ELPA, MELPA, and NonGNU ELPA packages.
 - *Transient Menus*: Fast keyboard access via =arch-dispatch= and mode-specific transient menus.
 
+* Shared Dashboard Views
+:PROPERTIES:
+:CUSTOM_ID: shared-dashboard-views
+:END:
+
+Requires =dashux= 0.1.  Press =/= for grouped, live-count-annotated
+=+attribute:value= and =-attribute:value= filters.  Clauses compose without
+clearing unrelated filters; a non-empty view cannot be filtered to zero rows.
+Multi-valued positive attributes use AND; single-valued positives use OR.
+
+The =v= prefix provides =s= save, =j= load here, =o= open saved, =c= clone,
+=b= switch buffer, =d= delete, =r= rename, =-= remove a clause, and =w= scope.
+Press =-= to restore the saved/loaded/cloned base, or =C-u -= / =v 0= to
+clear clauses while retaining scope.  Buffer names follow the active view.
+Saved views persist when =savehist-mode= is enabled.
+
+Both system and ELPA package dashboards compose status, repository/archive,
+and regexp clauses.  =j= finds a package; =f= aliases filtering.  Existing
+=v i= and =v u= shortcuts add installed/upgradeable clauses.  System views
+preserve their host, backend, wide-mode, and search scope when cloned.
+
 * Contents                                                       :TOC:
 :PROPERTIES:
 :CUSTOM_ID: contents

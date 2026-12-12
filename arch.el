@@ -2,7 +2,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (yaml "0.5.0") (compat "30.0.0.0"))
+;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0"))
 ;; Keywords: tools, package, arch, elpa
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -28,6 +28,7 @@
 (require 'tabulated-list)
 (require 'transient)
 (require 'annotated-completing-read)
+(require 'dashux)
 (require 'compat)
 
 (autoload 'arch-upgrade-packages "arch-upgrade" nil t)
@@ -1283,6 +1284,12 @@ command to reinstall or upgrade an already-installed package."
     (funcall (or (arch-backend-search-fn (arch--default-backend))
                  (user-error "Backend does not support search")) query)))
 
+(defvar-local arch--list-backend nil
+  "Backend used by the current arch-list buffer.")
+
+(defvar-local arch--list-search nil
+  "Search query and AUR-only flag for this list, or nil.")
+
 (defun arch--search-list (query aur-only)
   "Display results for QUERY in a package list; AUR-ONLY limits the search."
   (let ((host arch-host)
@@ -1293,7 +1300,8 @@ command to reinstall or upgrade an already-installed package."
       (arch--init-list-buffer host backend)
       (setq arch--list-backend (arch--default-backend)
             arch--list-search (cons query aur-only))
-      (arch-list-refresh))
+      (arch-list-refresh)
+      (setq dashux--base (dashux-copy-state dashux--current)))
     (pop-to-buffer buf)))
 
 ;;;###autoload
@@ -1693,9 +1701,6 @@ Used to group candidates in `arch-switch-to-buffer'."
       :category 'arch-buffer
       :group-name (lambda (name) (arch--buffer-kind (get-buffer name)))))))
 
-(defvar-local arch--list-backend nil
-  "Backend used by the current arch-list buffer.")
-
 (defvar-local arch--marked (make-hash-table :test #'equal)
   "Hash table of marked package names in the current arch-list buffer.")
 
@@ -1705,8 +1710,8 @@ Used to group candidates in `arch-switch-to-buffer'."
 (defvar-local arch--all-entries nil
   "Full unfiltered tabulated-list entries for the current arch-list buffer.")
 
-(defvar-local arch--list-search nil
-  "Search query and AUR-only flag for this list, or nil.")
+(defvar-local arch--view-cached nil
+  "Non-nil after the current view's scoped pool has been populated.")
 
 (defvar-local arch--list-wide nil
   "When non-nil, arch-list shows all sync-DB packages rather than installed only.")
@@ -1795,7 +1800,7 @@ MARKED is a hash table of marked package names."
 (define-key arch-list-mode-map (kbd "I")   #'arch-list-fetch-info)
 (define-key arch-list-mode-map (kbd "a")   #'arch-list-actions)
 (define-key arch-list-mode-map (kbd "r")   #'arch-list-remove)
-(define-key arch-list-mode-map (kbd "f")   #'arch-list-filter)
+(define-key arch-list-mode-map (kbd "f")   #'dashux-filter)
 (define-key arch-list-mode-map (kbd "F")   #'arch-list-filter-clear)
 (define-key arch-list-mode-map (kbd "u")   #'arch-list-upgrade)
 (define-key arch-list-mode-map (kbd "U")   #'arch-list-upgrade-all)
@@ -1806,7 +1811,7 @@ MARKED is a hash table of marked package names."
 (define-key arch-list-mode-map (kbd "DEL") #'arch-list-unmark)
 (define-key arch-list-mode-map (kbd "s")   #'arch-search)
 (define-key arch-list-mode-map (kbd "S")   #'arch-search-aur)
-(define-key arch-list-mode-map (kbd "/")   #'arch-list-find)
+(define-key arch-list-mode-map (kbd "j")   #'arch-list-find)
 (define-key arch-list-mode-map (kbd "w")   #'arch-list-toggle-wide)
 (define-key arch-list-mode-map (kbd "K")   #'arch-kill-buffers)
 (define-key arch-list-mode-map (kbd "g")   #'arch-list-refresh)
@@ -1837,7 +1842,16 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
          '("Description" 44 nil)))
   (setq tabulated-list-sort-key '("Name" . nil))
   (tabulated-list-init-header)
-  (arch--list-setup))
+  (setq arch--marked (make-hash-table :test #'equal))
+  (arch--list-setup)
+  (dashux-mode 1)
+  (let ((map (copy-keymap dashux-mode-map))
+        (views (copy-keymap dashux-map)))
+    (keymap-set views "i" #'arch-list-view-installed)
+    (keymap-set views "u" #'arch-list-view-upgradeable)
+    (keymap-set map "v" (cons "views" views))
+    (setq-local minor-mode-overriding-map-alist
+                (cons (cons 'dashux-mode map) minor-mode-overriding-map-alist))))
 
 (defun arch-list-toggle-wide ()
   "Toggle between installed-only and all-packages (sync DB) view."
@@ -1870,11 +1884,18 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
                           (funcall (arch-backend-list-fn backend)))))))
     (setq arch--all-entries
           (seq-map (lambda (pkg) (arch--build-list-entry pkg arch--marked)) pkgs))
-    (setq tabulated-list-entries
-          (if arch--filter
-              (seq-filter (lambda (e) (funcall arch--filter (car e))) arch--all-entries)
-            arch--all-entries))
-    (tabulated-list-print t)))
+    (setq arch--view-cached t)
+    (if dashux-mode
+        (progn
+          (setf (dashux-state-scope dashux--current) (arch--view-scope))
+          (arch--view-render dashux--current)
+          (dashux--sync-buffer-name))
+      (setq tabulated-list-entries
+            (if arch--filter
+                (seq-filter (lambda (entry) (funcall arch--filter (car entry)))
+                            arch--all-entries)
+              arch--all-entries))
+      (tabulated-list-print t))))
 
 ;;; Filter predicates
 
@@ -1929,31 +1950,22 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
 (defun arch-list-filter ()
   "Open a filtered package list via ACR."
   (interactive)
-  (let* ((choice (annotated-completing-read
-                  (seq-map (lambda (opt) (cons (car opt) (caddr opt)))
-                           arch--filter-options)
-                  :prompt "Filter packages: "
-                  :require-match t
-                  :category 'arch-filter)))
-    (arch--list-filter-view (cadr (assoc choice arch--filter-options)) choice)))
+  (dashux-filter))
 
 (defun arch-list-view-installed ()
   "Open a view of installed packages in the current list."
   (interactive)
-  (arch--list-filter-view #'arch--filter-installed-p "installed"))
+  (dashux-add-clause '(status + installed)))
 
 (defun arch-list-view-upgradeable ()
   "Open a view of upgradeable packages in the current list."
   (interactive)
-  (arch--list-filter-view #'arch--filter-upgradeable-p "upgradeable"))
+  (dashux-add-clause '(status + upgradeable)))
 
 (defun arch-list-filter-clear ()
   "Remove the active filter and show all packages."
   (interactive)
-  (setq arch--filter nil)
-  (setq tabulated-list-entries arch--all-entries)
-  (tabulated-list-print t)
-  (message "arch: filter cleared"))
+  (dashux-reset-to-base))
 
 (defun arch-explicit-packages ()
   "Return (name . source) pairs for every explicitly-installed package.
@@ -2557,6 +2569,109 @@ Notifications enabled explicitly remain active after list buffers close."
         (add-hook 'change-major-mode-hook #'arch--list-notifications-stop nil t)
         (add-hook 'kill-buffer-hook #'arch--list-notifications-stop nil t))
     (arch--list-notifications-stop)))
+
+(defun arch--view-scope ()
+  "Capture the current package query as printable scope data."
+  (list :host arch-host :backend arch-default-backend
+        :wide arch--list-wide :search arch--list-search))
+
+(defun arch--view-render (state)
+  "Render cached packages matching STATE without running package commands."
+  (setq arch--view-cached t)
+  (setq tabulated-list-entries
+        (dashux-filter-items (dashux-backend-for-mode) state arch--all-entries))
+  (tabulated-list-print t))
+
+(defun arch--view-attribute (name cardinality values match)
+  "Create attribute NAME with CARDINALITY, VALUES, and a package MATCH predicate.
+VALUES is either a list of values or a function deriving one from a package."
+  (dashux-attribute-create
+   :name name :label (symbol-name name) :cardinality cardinality
+   :values-fn (lambda (items)
+                (if (functionp values)
+                    (thread-last items
+                      (seq-map (lambda (entry) (funcall values (car entry))))
+                      (seq-filter #'identity)
+                      seq-uniq
+                      (seq-map #'list))
+                  (seq-map #'list values)))
+   :match-fn (lambda (entry value) (funcall match (car entry) value))))
+
+(dashux-register-backend
+ (dashux-backend-create
+  :id 'arch-list :mode 'arch-list-mode
+  :format-buffer-name (lambda (tag)
+                        (arch--buffer-name (if tag
+                                              (format "*arch-list: %s*" tag)
+                                            "*arch-list*")))
+  :items-fn (lambda () arch--all-entries)
+  :attributes
+  (list
+   (arch--view-attribute
+    'status 'multi '(installed not-installed upgradeable explicit dep orphan required marked)
+    (lambda (pkg value)
+      (funcall (cdr (assq value '((installed . arch--filter-installed-p)
+                                  (not-installed . arch--filter-not-installed-p)
+                                  (upgradeable . arch--filter-upgradeable-p)
+                                  (explicit . arch--filter-explicit-p)
+                                  (dep . arch--filter-dep-p)
+                                  (orphan . arch--filter-orphan-p)
+                                  (required . arch--filter-required-p)
+                                  (marked . arch--filter-marked-p))))
+               pkg)))
+   (arch--view-attribute 'repo 'single #'arch--pkg-repo-display
+                         (lambda (pkg value) (equal value (arch--pkg-repo-display pkg))))
+   (arch--view-attribute 'source 'single '(official aur)
+                         (lambda (pkg value)
+                           (eq value (if (arch-pkg-aur-p pkg) 'aur 'official))))
+   (dashux-attribute-create
+    :name 'match :label "regexp" :cardinality 'multi
+    :prompt-fn (lambda (_) (read-regexp "Package regexp: "))
+    :match-fn (lambda (entry value)
+                (string-match-p value
+                                (concat (arch-pkg-name (car entry)) " "
+                                        (arch-pkg-description (car entry)))))))
+  :default-state-fn (lambda () (dashux-state-create :scope (arch--view-scope)))
+  :apply-fn
+  (lambda (state)
+    (let* ((scope (dashux-state-scope state))
+           (changed (not (equal scope (arch--view-scope)))))
+      (arch--set-buffer-context (plist-get scope :host) (plist-get scope :backend))
+      (setq arch--list-backend (arch--default-backend))
+      (setq arch--list-wide (plist-get scope :wide))
+      (setq arch--list-search (plist-get scope :search))
+      (if (or changed (not arch--view-cached))
+          (arch-list-refresh)
+        (arch--view-render state))))
+  :capture-extra-fn (lambda () (list :sort tabulated-list-sort-key))
+  :restore-extra-fn (lambda (extra)
+                      (when (plist-member extra :sort)
+                        (setq tabulated-list-sort-key (plist-get extra :sort))))
+  :scope-format-fn
+  (lambda (scope)
+    (string-join (delq nil (list (when (plist-get scope :wide) "all")
+                                (car (plist-get scope :search)))) " "))
+  :clone-fn
+  (lambda (source target _state)
+    (with-current-buffer target
+      (setq arch--marked (copy-hash-table (buffer-local-value 'arch--marked source)))
+      (setq arch--all-entries
+            (seq-map (lambda (entry)
+                       (arch--build-list-entry (copy-sequence (car entry)) arch--marked))
+                     (buffer-local-value 'arch--all-entries source)))
+      (setq arch--view-cached t)
+      (setq arch--list-backend (buffer-local-value 'arch--list-backend source))))
+  :open-buffer-fn
+  (lambda (state)
+    (let ((buffer (generate-new-buffer "*arch-list*"))
+          (arch-list-populate-cache nil)
+          (arch-list-enable-notifications nil)
+          (scope (dashux-state-scope state)))
+      (with-current-buffer buffer
+        (arch--init-list-buffer (plist-get scope :host) (plist-get scope :backend))
+        (setq arch--list-wide (plist-get scope :wide))
+        (setq arch--list-search (plist-get scope :search)))
+      buffer))))
 
 (provide 'arch)
 ;;; arch.el ends here

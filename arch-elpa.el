@@ -26,8 +26,12 @@
 (require 'tabulated-list)
 (require 'transient)
 (require 'annotated-completing-read)
+(require 'dashux)
 (require 'arch)
 (require 'compat)
+
+(defvar-local arch-elpa--view-cached nil
+  "Non-nil after this view's scoped package pool has been populated.")
 
 ;;; Package info helpers
 
@@ -145,18 +149,17 @@ Union of installed packages and packages available from configured archives."
   "U"     #'arch-elpa-list-upgrade-all
   "v i"   #'arch-elpa-list-view-installed
   "v u"   #'arch-elpa-list-view-upgradeable
-  "f"     #'arch-elpa-list-filter
+  "f"     #'dashux-filter
   "F"     #'arch-elpa-list-filter-clear
   "w"     #'arch-elpa-list-toggle-wide
   "s"     #'arch-elpa-search
-  "/"     #'arch-elpa-list-find
+  "j"     #'arch-elpa-list-find
   "SPC"   #'arch-elpa-list-toggle-mark
   "m"     #'arch-elpa-list-mark
   "M"     #'arch-elpa-list-unmark-all
   "DEL"   #'arch-elpa-list-unmark
   "D"     #'arch-elpa-search-deps-of-dependents
   "v g"   #'arch-elpa-list-view-deps-of-dependents
-  "v d g" #'arch-elpa-list-view-deps-of-dependents
   "g"     #'arch-elpa-list-refresh
   "C"     #'arch-elpa-list-refresh-contents
   "RET"   #'arch-elpa-list-show-info
@@ -183,7 +186,17 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
          '("Version"  14 t)
          '("Summary"  44 nil)))
   (setq tabulated-list-sort-key '("Name" . nil))
-  (tabulated-list-init-header))
+  (tabulated-list-init-header)
+  (setq arch-elpa--marked (make-hash-table :test #'equal))
+  (dashux-mode 1)
+  (let ((map (copy-keymap dashux-mode-map))
+        (views (copy-keymap dashux-map)))
+    (keymap-set views "i" #'arch-elpa-list-view-installed)
+    (keymap-set views "u" #'arch-elpa-list-view-upgradeable)
+    (keymap-set views "g" #'arch-elpa-list-view-deps-of-dependents)
+    (keymap-set map "v" (cons "views" views))
+    (setq-local minor-mode-overriding-map-alist
+                (cons (cons 'dashux-mode map) minor-mode-overriding-map-alist))))
 
 (defun arch-elpa-list-toggle-wide ()
   "Toggle between installed-only and installed+available package view."
@@ -200,11 +213,18 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
   (let* ((names (if arch-elpa--list-wide (arch-elpa--all-names) (map-keys package-alist)))
          (pkgs (seq-map #'arch-elpa--pkg-for-name names)))
     (setq arch-elpa--all-entries (seq-map #'arch-elpa--build-entry pkgs))
-    (setq tabulated-list-entries
-          (if arch-elpa--filter
-              (seq-filter (lambda (e) (funcall arch-elpa--filter (car e))) arch-elpa--all-entries)
-            arch-elpa--all-entries))
-    (tabulated-list-print t)))
+    (setq arch-elpa--view-cached t)
+    (if dashux-mode
+        (progn
+          (setf (dashux-state-scope dashux--current) (list :wide arch-elpa--list-wide))
+          (arch-elpa--view-render dashux--current)
+          (dashux--sync-buffer-name))
+      (setq tabulated-list-entries
+            (if arch-elpa--filter
+                (seq-filter (lambda (entry) (funcall arch-elpa--filter (car entry)))
+                            arch-elpa--all-entries)
+              arch-elpa--all-entries))
+      (tabulated-list-print t))))
 
 (defun arch-elpa-list-refresh-contents ()
   "Refresh archive contents from configured archives, then rebuild the list."
@@ -345,52 +365,45 @@ dependency summary in the echo area (or show info with prefix argument)."
 (defun arch-elpa-list-filter ()
   "Set a filter on the arch-elpa package list via ACR."
   (interactive)
-  (let ((choice (annotated-completing-read
-                 (seq-map (lambda (opt) (cons (car opt) (caddr opt))) arch-elpa--filter-options)
-                 :prompt "Filter packages: "
-                 :require-match t
-                 :category 'arch-elpa-filter)))
-    (setq arch-elpa--filter (symbol-function (cadr (assoc choice arch-elpa--filter-options))))
-    (setq tabulated-list-entries
-          (seq-filter (lambda (e) (funcall arch-elpa--filter (car e))) arch-elpa--all-entries))
-    (tabulated-list-print t)
-    (message "arch-elpa: filter: %s" choice)))
+  (dashux-filter))
 
 (defun arch-elpa-list-filter-clear ()
   "Remove the active filter and show all packages."
   (interactive)
-  (setq arch-elpa--filter nil)
-  (setq tabulated-list-entries arch-elpa--all-entries)
-  (tabulated-list-print t)
-  (message "arch-elpa: filter cleared"))
+  (dashux-reset-to-base))
 
 (defun arch-elpa-list-set-filter (predicate label)
-  "Filter the arch-elpa list buffer with PREDICATE labeled LABEL."
-  (setq arch-elpa--filter predicate)
-  (setq tabulated-list-entries
-        (seq-filter (lambda (e) (funcall arch-elpa--filter (car e))) arch-elpa--all-entries))
-  (tabulated-list-print t)
-  (message "arch-elpa: filter: %s" label))
+  "Add the built-in PREDICATE labeled LABEL through the view guard.
+Arbitrary closures are unsupported; register a dashux attribute instead."
+  (let ((status (car (rassq predicate
+                            '((installed . arch-elpa--filter-installed-p)
+                              (available . arch-elpa--filter-available-p)
+                              (built-in . arch-elpa--filter-built-in-p)
+                              (upgradeable . arch-elpa--filter-upgradeable-p)
+                              (zero-dependencies . arch-elpa--filter-zero-dependencies-p)
+                              (zero-dependents . arch-elpa--filter-zero-dependents-p))))))
+    (unless status (user-error "Unsupported filter %s; register a dashux attribute" label))
+    (dashux-add-clause (list 'status '+ status))))
 
 (defun arch-elpa-list-view-installed ()
   "Show installed packages in the current list."
   (interactive)
-  (arch-elpa-list-set-filter #'arch-elpa--filter-installed-p "installed"))
+  (dashux-add-clause '(status + installed)))
 
 (defun arch-elpa-list-view-upgradeable ()
   "Show upgradeable packages in the current list."
   (interactive)
-  (arch-elpa-list-set-filter #'arch-elpa--filter-upgradeable-p "upgradeable"))
+  (dashux-add-clause '(status + upgradeable)))
 
 (defun arch-elpa-list-view-zero-dependencies ()
   "Filter the list to installed packages with zero dependencies."
   (interactive)
-  (arch-elpa-list-set-filter #'arch-elpa--filter-zero-dependencies-p "zero dependencies"))
+  (dashux-add-clause '(status + zero-dependencies)))
 
 (defun arch-elpa-list-view-zero-dependents ()
   "Filter the list to installed packages with zero dependents."
   (interactive)
-  (arch-elpa-list-set-filter #'arch-elpa--filter-zero-dependents-p "zero dependents"))
+  (dashux-add-clause '(status + zero-dependents)))
 
 (defun arch-elpa-list-view-deps-of-dependents (&optional target-pkg)
   "Filter the list to show dependencies of dependents of TARGET-PKG."
@@ -398,11 +411,8 @@ dependency summary in the echo area (or show info with prefix argument)."
    (list (if (arch-elpa-list--pkg-at-point-p)
              (arch-elpa-pkg-name (arch-elpa--pkg-at-point))
            (intern (arch-elpa--select-package "Package: ")))))
-  (let* ((sym (if (stringp target-pkg) (intern target-pkg) target-pkg))
-         (graph (arch-elpa-depgraph))
-         (deps-of-deps (arch-depgraph-deps-of-dependents graph sym))
-         (pred (lambda (pkg) (memq (arch-elpa-pkg-name pkg) deps-of-deps))))
-    (arch-elpa-list-set-filter pred (format "deps of dependents of %s (%d)" sym (length deps-of-deps)))))
+  (dashux-add-clause
+   (list 'dep-of '+ (if (stringp target-pkg) (intern target-pkg) target-pkg))))
 
 ;;; Package actions
 
@@ -856,6 +866,82 @@ If TARGET-PKG is nil, prompt with ACR."
       (arch-elpa-list-mode)
       (arch-elpa-list-refresh))
     (pop-to-buffer buf)))
+
+(defun arch-elpa--view-render (state)
+  "Render cached ELPA rows matching STATE without package discovery."
+  (setq tabulated-list-entries
+        (dashux-filter-items (dashux-backend-for-mode) state arch-elpa--all-entries))
+  (tabulated-list-print t))
+
+(dashux-register-backend
+ (dashux-backend-create
+  :id 'arch-elpa :mode 'arch-elpa-list-mode
+  :format-buffer-name (lambda (tag)
+                        (if tag
+                            (format "*arch-elpa-packages: %s*" tag)
+                          "*arch-elpa-packages*"))
+  :items-fn (lambda () arch-elpa--all-entries)
+  :attributes
+  (list
+   (arch--view-attribute
+    'status 'multi '(installed available built-in upgradeable zero-dependencies zero-dependents marked)
+    (lambda (pkg value)
+      (if (eq value 'marked)
+          (map-elt arch-elpa--marked (arch-elpa-pkg-name pkg))
+        (funcall
+         (cdr (assq value '((installed . arch-elpa--filter-installed-p)
+                            (available . arch-elpa--filter-available-p)
+                            (built-in . arch-elpa--filter-built-in-p)
+                            (upgradeable . arch-elpa--filter-upgradeable-p)
+                            (zero-dependencies . arch-elpa--filter-zero-dependencies-p)
+                            (zero-dependents . arch-elpa--filter-zero-dependents-p))))
+         pkg))))
+   (arch--view-attribute 'archive 'single #'arch-elpa-pkg-archive
+                         (lambda (pkg value) (equal value (arch-elpa-pkg-archive pkg))))
+   (dashux-attribute-create
+    :name 'match :label "regexp" :cardinality 'multi
+    :prompt-fn (lambda (_) (read-regexp "Package regexp: "))
+    :match-fn (lambda (entry value)
+                (string-match-p value
+                                (format "%s %s" (arch-elpa-pkg-name (car entry))
+                                        (arch-elpa-pkg-summary (car entry))))))
+   (dashux-attribute-create
+    :name 'dep-of :label "dependency graph" :cardinality 'single
+    :prompt-fn (lambda (_) (intern (arch-elpa--select-package "Dependents of: ")))
+    :match-fn (lambda (entry value)
+                (memq (arch-elpa-pkg-name (car entry))
+                      (arch-depgraph-deps-of-dependents (arch-elpa-depgraph) value)))))
+  :default-state-fn (lambda () (dashux-state-create :scope (list :wide arch-elpa--list-wide)))
+  :apply-fn
+  (lambda (state)
+    (let ((changed (not (eq arch-elpa--list-wide
+                            (plist-get (dashux-state-scope state) :wide)))))
+      (setq arch-elpa--list-wide (plist-get (dashux-state-scope state) :wide))
+      (if (or changed (not arch-elpa--view-cached))
+          (arch-elpa-list-refresh)
+        (arch-elpa--view-render state))))
+  :scope-format-fn (lambda (scope) (when (plist-get scope :wide) "all"))
+  :capture-extra-fn (lambda () (list :sort tabulated-list-sort-key))
+  :restore-extra-fn (lambda (extra)
+                      (when (plist-member extra :sort)
+                        (setq tabulated-list-sort-key (plist-get extra :sort))))
+  :clone-fn
+  (lambda (source target _state)
+    (with-current-buffer target
+      (setq arch-elpa--all-entries
+            (seq-map (lambda (entry)
+                       (list (copy-sequence (car entry)) (copy-sequence (cadr entry))))
+                     (buffer-local-value 'arch-elpa--all-entries source)))
+      (setq arch-elpa--marked
+            (copy-hash-table (buffer-local-value 'arch-elpa--marked source)))
+      (setq arch-elpa--view-cached t)))
+  :open-buffer-fn
+  (lambda (state)
+    (let ((buffer (generate-new-buffer "*arch-elpa-packages*")))
+      (with-current-buffer buffer
+        (arch-elpa-list-mode)
+        (setq arch-elpa--list-wide (plist-get (dashux-state-scope state) :wide)))
+      buffer))))
 
 (provide 'arch-elpa)
 ;;; arch-elpa.el ends here

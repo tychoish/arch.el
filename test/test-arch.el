@@ -473,6 +473,7 @@
                         (arch--build-list-entry (arch-pkg--make :name "two" :repo "core" :version "1" :description "") arch--marked)))
             (setf (map-elt arch--marked "one") t)
             (save-window-excursion
+              (dashux-clone)
               (arch-list-view-installed)
               (setq view (current-buffer))))
           (with-current-buffer view
@@ -1102,7 +1103,7 @@ output does."
   "AUR search results remain in a refreshable list and install through ABS."
   (let* ((pkg (arch-pkg--make :name "sample-aur" :repo "aur" :version "1" :description "Sample"))
          (arch--cache-populated-p t)
-         (calls 0) installed)
+         (calls 0) installed view)
     (cl-letf (((symbol-function 'arch--search-packages)
                (lambda (query aur) (should (equal query "sample")) (should aur)
                  (cl-incf calls) (list pkg)))
@@ -1112,8 +1113,9 @@ output does."
               ((symbol-function 'pop-to-buffer) #'identity))
       (unwind-protect
           (progn
-            (arch-search-aur "sample")
-            (with-current-buffer "*arch-aur-search*"
+            (setq view (arch-search-aur "sample"))
+            (with-current-buffer view
+              (should (string-match-p "sample" (buffer-name)))
               (should (derived-mode-p 'arch-list-mode))
               (should (arch-pkg-aur-p (caar tabulated-list-entries)))
               (goto-char (point-min))
@@ -1121,7 +1123,7 @@ output does."
               (should (equal installed "sample-aur"))
               (arch-list-refresh)
               (should (= calls 2))))
-        (when-let* ((buf (get-buffer "*arch-aur-search*"))) (kill-buffer buf))))))
+        (when (buffer-live-p view) (kill-buffer view))))))
 
 (ert-deftest arch-test-aur-search-info-fallback ()
   "AUR search metadata provides details and links when pacman has no info."
