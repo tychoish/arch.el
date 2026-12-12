@@ -8,6 +8,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'arch-upgrade)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
 (require 'test-helper)
 
 (ert-deftest arch-upgrade-register-packages-deduplicates ()
