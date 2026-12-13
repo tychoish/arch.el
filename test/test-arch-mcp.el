@@ -133,7 +133,7 @@
             (should (eq (plist-get dry :dry_run) t))
             (should (= (plist-get dry :stale_count) 1))
             (should (file-directory-p old-dir)))
-          (cl-letf (((symbol-function 'native-comp-available-p) (lambda () nil)))
+          (cl-letf (((symbol-function 'arch-elpa-schedule-quickstart-refresh) #'ignore))
             (let ((clean (arch-mcp-test--call 'arch_elpa_clean_stale '(:dry_run :json-false))))
               (should (eq (plist-get clean :dry_run) :json-false))
               (should (= (plist-get clean :deleted_count) 1))
