@@ -38,19 +38,33 @@
 
 (defun transient-test/collect-keys (prefix-sym)
   "Return a list of all :key strings in PREFIX-SYM's transient layout.
+Supports both modern Transient (`(CLASS :key ...)') and Emacs 29/30
+built-in Transient (`(LEVEL CLASS (:key ...))').
 Uses an iterative walk so no recursion limit applies."
   (let ((queue (list (get prefix-sym 'transient--layout)))
         keys)
     (while queue
       (let ((node (pop queue)))
         (cond
-          ((and (vectorp node) (not (byte-code-function-p node)))
-           (setq queue (append (seq-into node 'list) queue)))
-          ((and (consp node) (eq (car node) 'transient-suffix))
-           (when-let* ((key (plist-get (cdr node) :key)))
-             (push key keys)))
-          ((consp node)
-           (setq queue (append node queue))))))
+         ((and (vectorp node) (not (byte-code-function-p node)))
+          (setq queue (append (seq-into node 'list) queue)))
+         ((and (consp node)
+               (symbolp (car node))
+               (string-prefix-p "transient-" (symbol-name (car node)))
+               (keywordp (cadr node)))
+          (when-let* ((key (plist-get (cdr node) :key)))
+            (push key keys)))
+         ((and (consp node)
+               (integerp (car node))
+               (symbolp (cadr node))
+               (string-prefix-p "transient-" (symbol-name (cadr node)))
+               (listp (caddr node)))
+          (when-let* ((key (plist-get (caddr node) :key)))
+            (push key keys))
+          (when (cdddr node)
+            (setq queue (append (cdddr node) queue))))
+         ((consp node)
+          (setq queue (append node queue))))))
     (nreverse keys)))
 
 (defun transient-test/key-sequence-prefix-p (short long)
