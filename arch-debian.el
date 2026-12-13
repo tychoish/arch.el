@@ -182,6 +182,9 @@
                  (mapconcat #'shell-quote-argument (arch-debian--command "dist-upgrade") " ")))
    'upgrade-all))
 
+(declare-function arch-daemons-debian-restarts "arch-daemons"
+                  (&optional upgraded-pkgs))
+
 (arch-register-backend
  (arch-backend--make
   :name "apt" :label "Debian (apt)"
@@ -195,7 +198,8 @@
   :default-install-method 'direct
   :install-batch-fn #'arch-debian--install-batch
   :remove-fn #'arch-debian--remove :upgrade-fn #'arch-debian--upgrade
-  :upgrade-all-fn #'arch-debian--upgrade-all :sync-fn #'arch-debian--sync))
+  :upgrade-all-fn #'arch-debian--upgrade-all :sync-fn #'arch-debian--sync
+  :daemon-restarts-fn #'arch-daemons-debian-restarts))
 
 (provide 'arch-debian)
 ;;; arch-debian.el ends here

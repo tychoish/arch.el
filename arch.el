@@ -2,7 +2,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0") (mcpkit "0.1.0") (hitl "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0") (mcpkit "0.1.0") (hitl "0.1.0") (sprite "0.1"))
 ;; Keywords: tools, package, arch, elpa
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -41,6 +41,11 @@
 (autoload 'arch-elpa-install-local "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-refresh-package-quickstart "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-clean-stale-packages "arch-elpa-bootstrap" nil t)
+(autoload 'arch-daemons "arch-daemons" nil t)
+(autoload 'arch-daemons-detect-restarts "arch-daemons" nil t)
+(autoload 'arch-daemons-pacman-restarts "arch-daemons")
+(autoload 'arch-daemons-debian-restarts "arch-daemons")
+(autoload 'arch-daemons-restart-affected "arch-daemons" nil t)
 (autoload 'arch-mcp-start "arch-mcp" nil t)
 
 ;;; Backend protocol
@@ -69,7 +74,8 @@
   abs-install-fn  ; (fn pkg-name) — install/upgrade from source (clone/pull + build); nil = unsupported
   abs-rebuild-fn  ; (fn pkg-name) — rebuild from existing source clone; nil = unsupported
   depgraph-fn     ; (fn) → arch-depgraph; nil = unsupported
-  sync-fn)
+  sync-fn
+  daemon-restarts-fn) ; (fn &optional upgraded-pkgs) → list of restart plists; nil = unsupported
 
 (defvar arch--backends (make-hash-table :test #'equal)
   "Registry of arch backends keyed by name string.")
@@ -2326,7 +2332,8 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
     ("xf" "Force sync (-Syy)"           arch-sync-force)
     ("p"  "Upgrade installed (-Su)"     arch-upgrade-system)
     ("u"  "Full system upgrade"          arch-upgrade-all)
-    ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)]
+    ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)
+    ("d"  "Daemons dashboard"            arch-daemons)]
    ["ELPA"
     ("el" "List ELPA packages"           arch-elpa-list)
     ("ep" "Install bootstrap packages"   arch-elpa-install-packages)
@@ -2463,7 +2470,8 @@ individually via `arch-abs-install'."
   :upgrade-fn #'arch--pacman-upgrade
   :upgrade-all-fn #'arch--pacman-upgrade-all
   :sync-fn #'arch--pacman-sync
-  :depgraph-fn    #'arch-pacman-depgraph))
+  :depgraph-fn    #'arch-pacman-depgraph
+  :daemon-restarts-fn #'arch-daemons-pacman-restarts))
 
 (arch-register-backend
    (arch-backend--make
@@ -2488,7 +2496,8 @@ individually via `arch-abs-install'."
     :upgrade-all-fn #'arch--pacman-upgrade-all-warn-aur
     :sync-fn #'arch--pacman-sync
     :abs-install-fn #'arch--aur-abs-install
-    :abs-rebuild-fn #'arch--aur-abs-rebuild))
+    :abs-rebuild-fn #'arch--aur-abs-rebuild
+    :daemon-restarts-fn #'arch-daemons-pacman-restarts))
 
 (declare-function alert "alert")
 
