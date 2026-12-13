@@ -534,4 +534,45 @@
         (delete-directory hitl-plan-directory t)))))
 
 (provide 'test-arch-elpa-bootstrap)
+(ert-deftest arch-elpa-bootstrap-test-quickstart-command-is-isolated-batch ()
+  "The refresh subprocess is a batch Emacs configured for this quickstart file."
+  (let* ((package-quickstart-file "/tmp/arch-qs/package-quickstart.el")
+         (command (arch-elpa--quickstart-command)))
+    (should (member "--batch" command))
+    (should (member "-Q" command))
+    (should (string-match-p (regexp-quote package-quickstart-file) (car (last command))))
+    (should (string-match-p "package-quickstart-refresh" (car (last command))))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-async-skips-fresh-and-running ()
+  "Async refresh starts nothing when fresh, and reuses a running process."
+  (cl-letf (((symbol-function 'arch-elpa-package-quickstart-stale-p) (lambda () nil)))
+    (let ((noninteractive nil)
+          (arch-elpa--quickstart-process nil))
+      (should-not (arch-elpa-refresh-package-quickstart-async))
+      (let ((proc (start-process "arch-test-sleep" nil "sleep" "5")))
+        (unwind-protect
+            (let ((arch-elpa--quickstart-process proc))
+              (should (eq proc (arch-elpa-refresh-package-quickstart-async t))))
+          (delete-process proc))))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-async-regenerates-in-subprocess ()
+  "A forced async refresh writes the quickstart file from a batch child."
+  (let* ((dir (make-temp-file "arch-qs-" t))
+         (package-user-dir (expand-file-name "elpa" dir))
+         (package-quickstart-file (expand-file-name "package-quickstart.el" dir))
+         (noninteractive nil)
+         (arch-elpa--quickstart-process nil)
+         (arch-elpa-quickstart-rebuild-needed t))
+    (make-directory package-user-dir t)
+    (unwind-protect
+        (cl-letf (((symbol-function 'arch-elpa--native-compile-quickstart) #'ignore))
+          (let ((proc (arch-elpa-refresh-package-quickstart-async t)))
+            (should (processp proc))
+            (let ((deadline (+ (float-time) 60)))
+              (while (and (process-live-p proc) (< (float-time) deadline))
+                (accept-process-output proc 0.2)))
+            (should (file-exists-p package-quickstart-file))
+            (should-not arch-elpa-quickstart-rebuild-needed)))
+      (delete-directory dir t))))
+
 ;;; test-arch-elpa-bootstrap.el ends here
