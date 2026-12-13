@@ -2,7 +2,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0"))
+;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0") (mcpkit "0.1.0"))
 ;; Keywords: tools, package, arch, elpa
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -42,6 +42,7 @@
 (autoload 'arch-elpa-refresh-package-quickstart "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-clean-stale-packages "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-progress-mode "arch-elpa-bootstrap" nil t)
+(autoload 'arch-mcp-start "arch-mcp" nil t)
 
 ;;; Backend protocol
 
