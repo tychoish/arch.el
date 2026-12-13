@@ -52,6 +52,7 @@
 (declare-function sprite-future-then "sprite-future" (future callback &optional on-reject))
 (declare-function sprite-future-cancel "sprite-future" (future &optional reason))
 (declare-function sprite-pool-mapcar "sprite-fleet" (fn-or-form items &rest args))
+(declare-function arch-elpa-setup-handle-package-event "arch-elpa-setup" (pkg status &optional res))
 
 (defvar arch-bury-progress-buffers)
 (defvar elpaish-bootstrap-packages)
@@ -171,6 +172,8 @@ Functions take no arguments."
 (defun arch-elpa--run-package-updated-hooks (pkg status res)
   "Run hooks signalling that PKG was installed or upgraded.
 STATUS is `installed' or `upgraded' and RES is the result plist."
+  (when (require 'arch-elpa-setup nil t)
+    (arch-elpa-setup-handle-package-event pkg status res))
   (run-hook-with-args 'arch-elpa-package-updated-functions pkg status res)
   (run-hooks 'arch-elpa-after-package-install-hook))
 
@@ -1677,6 +1680,8 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
           (if (null desc)
               (hitl-plan-skip "not installed")
             (package-delete desc)
+            (when (require 'arch-elpa-setup nil t)
+              (arch-elpa-setup-handle-package-event pkg 'removed))
             (let ((res (list :status :removed :pkg pkg)))
               (arch-elpa--plan-record-result session res)
               t)))

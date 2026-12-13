@@ -43,6 +43,8 @@
 (autoload 'arch-elpa-install-local "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-refresh-package-quickstart "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-clean-stale-packages "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-setup-sync "arch-elpa-setup" nil t)
+(autoload 'arch-elpa-sync-setup "arch-elpa" nil t)
 (autoload 'arch-daemons "arch-daemons" nil t)
 (autoload 'arch-daemons-detect-restarts "arch-daemons" nil t)
 (autoload 'arch-daemons-pacman-restarts "arch-daemons")

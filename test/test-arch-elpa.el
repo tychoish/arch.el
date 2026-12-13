@@ -355,5 +355,33 @@
     (should-not (transient-test/duplicate-keys keys))
     (should-not (transient-test/key-prefix-conflicts keys))))
 
+(ert-deftest arch-elpa-test-setup-lifecycle-notifications ()
+  "Verify `arch-elpa' install/upgrade/remove notify `arch-elpa-setup' and sync."
+  (let ((events nil)
+        (sync-args nil)
+        (fake-pkg (arch-elpa-pkg--make :name 'eaf :version "1.0"
+                                       :upgradeable-p t))
+        (fake-desc (arch-elpa-test--desc "1.0" "eaf")))
+    (cl-letf (((symbol-function 'arch-elpa--pkg-at-point) (lambda () fake-pkg))
+              ((symbol-function 'arch-elpa--installed-desc) (lambda (_) fake-desc))
+              ((symbol-function 'arch-elpa-list-refresh) #'ignore)
+              ((symbol-function 'package-install) #'ignore)
+              ((symbol-function 'package-upgrade) #'ignore)
+              ((symbol-function 'package-delete) #'ignore)
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'arch-elpa-setup-handle-package-event)
+               (lambda (pkg status &optional _res)
+                 (push (list pkg status) events)))
+              ((symbol-function 'arch-elpa-setup-sync)
+               (lambda (&optional pkg execute)
+                 (setq sync-args (list pkg execute)))))
+      (arch-elpa-list-install)
+      (arch-elpa-list-upgrade)
+      (arch-elpa-list-remove)
+      (should (equal (nreverse events)
+                     '((eaf installed) (eaf upgraded) (eaf removed))))
+      (arch-elpa-sync-setup 'eaf t)
+      (should (equal sync-args '(eaf t))))))
+
 (provide 'arch-elpa-test)
 ;;; arch-elpa-test.el ends here

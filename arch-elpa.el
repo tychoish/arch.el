@@ -29,6 +29,7 @@
 (require 'dashux)
 (require 'arch)
 (require 'arch-elpa-bootstrap)
+(require 'arch-elpa-setup)
 (require 'compat)
 
 (declare-function elpaish-recipe-summary "elpaish" (recipe))
@@ -567,6 +568,23 @@ If TARGET-PKG is nil, prompt with ACR."
         (when selected
           (arch-elpa-show-info (intern selected)))))))
 
+(defun arch-elpa--notify-setup (pkg status)
+  "Notify `arch-elpa-setup' of PKG lifecycle STATUS."
+  (when (fboundp 'arch-elpa-setup-handle-package-event)
+    (arch-elpa-setup-handle-package-event pkg status)))
+
+;;;###autoload
+(defun arch-elpa-sync-setup (&optional pkg execute)
+  "Inspect installed packages with `:elpaish-setup' and stage/run setup.
+When PKG is non-nil, inspect only PKG.  With prefix argument EXECUTE, run
+the resulting setup plan immediately."
+  (interactive
+   (list (when (derived-mode-p 'arch-elpa-list-mode)
+           (when-let* ((pkg (ignore-errors (arch-elpa--pkg-at-point))))
+             (arch-elpa-pkg-name pkg)))
+         current-prefix-arg))
+  (arch-elpa-setup-sync pkg execute))
+
 ;;;###autoload
 (defun arch-elpa-install ()
   "ACR-select and install an elisp package via `package-install'."
@@ -575,8 +593,10 @@ If TARGET-PKG is nil, prompt with ACR."
                           (seq-map #'arch-elpa--pkg-for-name (arch-elpa--all-names))))
          (name (arch-elpa--select-package "Install elisp package: " pkgs)))
     (when name
-      (package-install (intern name))
-      (message "arch-elpa: installed %s" name))))
+      (let ((sym (intern name)))
+        (package-install sym)
+        (arch-elpa--notify-setup sym 'installed)
+        (message "arch-elpa: installed %s" name)))))
 
 (defun arch-elpa-list-install ()
   "Install the package at point via `package-install'."
@@ -586,6 +606,7 @@ If TARGET-PKG is nil, prompt with ACR."
     (when (arch-elpa-pkg-installed-p pkg)
       (user-error "%s is already installed; use `arch-elpa-list-upgrade' instead" name))
     (package-install name)
+    (arch-elpa--notify-setup name 'installed)
     (arch-elpa-list-refresh)
     (message "arch-elpa: installed %s" name)))
 
@@ -598,6 +619,7 @@ If TARGET-PKG is nil, prompt with ACR."
                   (user-error "%s is not installed" name))))
     (when (yes-or-no-p (format "Remove %s? " name))
       (package-delete desc)
+      (arch-elpa--notify-setup name 'removed)
       (arch-elpa-list-refresh)
       (message "arch-elpa: removed %s" name))))
 
@@ -609,6 +631,7 @@ If TARGET-PKG is nil, prompt with ACR."
     (unless (arch-elpa-pkg-upgradeable-p pkg)
       (user-error "%s has no available upgrade" name))
     (package-upgrade name)
+    (arch-elpa--notify-setup name 'upgraded)
     (arch-elpa-list-refresh)
     (message "arch-elpa: upgraded %s" name)))
 
@@ -704,6 +727,7 @@ If TARGET-PKG is nil, prompt with ACR."
   (interactive)
   (when arch-elpa--info-package
     (package-install arch-elpa--info-package)
+    (arch-elpa--notify-setup arch-elpa--info-package 'installed)
     (arch-depgraph-clear 'elpa)
     (arch-elpa-show-info arch-elpa--info-package)
     (message "arch-elpa: installed %s" arch-elpa--info-package)))
@@ -715,6 +739,7 @@ If TARGET-PKG is nil, prompt with ACR."
     (if-let* ((desc (arch-elpa--installed-desc arch-elpa--info-package)))
         (when (yes-or-no-p (format "Remove %s? " arch-elpa--info-package))
           (package-delete desc)
+          (arch-elpa--notify-setup arch-elpa--info-package 'removed)
           (arch-depgraph-clear 'elpa)
           (arch-elpa-show-info arch-elpa--info-package)
           (message "arch-elpa: removed %s" arch-elpa--info-package))
@@ -727,6 +752,7 @@ If TARGET-PKG is nil, prompt with ACR."
     (if (arch-elpa--upgradeable-p arch-elpa--info-package)
         (progn
           (package-upgrade arch-elpa--info-package)
+          (arch-elpa--notify-setup arch-elpa--info-package 'upgraded)
           (arch-depgraph-clear 'elpa)
           (arch-elpa-show-info arch-elpa--info-package)
           (message "arch-elpa: upgraded %s" arch-elpa--info-package))
@@ -739,7 +765,9 @@ If TARGET-PKG is nil, prompt with ACR."
     ("D"  "Deps of dependents"  arch-elpa-info-search-deps-of-dependents)
     ("i"  "Install"             arch-elpa-info-install)
     ("r"  "Remove"              arch-elpa-info-remove)
-    ("u"  "Upgrade"             arch-elpa-info-upgrade)]
+    ("u"  "Upgrade"             arch-elpa-info-upgrade)
+    ("S"  "Sync setup"          (lambda () (interactive)
+                                  (arch-elpa-sync-setup arch-elpa--info-package)))]
    ["Navigation"
     ("s"  "Search packages"     arch-elpa-search)
     ("l"  "Package list"        arch-elpa-list)
@@ -1003,6 +1031,7 @@ If TARGET-PKG is nil, prompt with ACR."
     ("xu"  "Upgrade marked"  arch-elpa-list-upgrade-marked)
     ("xl"  "Install local"   arch-elpa-install-local)
     ("xs"  "Progress buffer" arch-elpa-show-progress)
+    ("xS"  "Sync setup"      arch-elpa-sync-setup)
     ("xq"  "Toggle quickstart" arch-elpa-toggle-quickstart)]
    ["View & Filter"
     ("RET" "Package info"    arch-elpa-list-show-info
