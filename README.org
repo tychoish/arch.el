@@ -612,6 +612,8 @@ Build and install a package from a local checkout, Git URL, or ELPAish recipe wh
 
 Synchronize ELPA ~load-path~ entries and regenerate an optimized ~package-quickstart-file~.
 
+Without a prefix argument it only regenerates when ~arch-elpa-package-quickstart-stale-p~ reports the file stale: the source or its =.elc= is missing or out of date, ~package-user-dir~ or a package directory is newer than the quickstart (for example after an install or removal), or ~arch-elpa-quickstart-rebuild-needed~ is set.  Init code that fails to load the quickstart can set that variable before this package loads; a successful refresh clears it.
+
 ** arch-elpa-clean-stale-packages
 :PROPERTIES:
 :CUSTOM_ID: arch-elpa-clean-stale-packages

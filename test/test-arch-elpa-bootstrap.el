@@ -140,7 +140,8 @@
   `(let* ((tmp (make-temp-file "arch-elpa-qs-fresh-" t))
           (package-user-dir (expand-file-name "elpa" tmp))
           (package-quickstart-file (expand-file-name "package-quickstart.el" tmp))
-          (elc (concat (file-name-sans-extension package-quickstart-file) ".elc")))
+          (elc (concat (file-name-sans-extension package-quickstart-file) ".elc"))
+          (arch-elpa-quickstart-rebuild-needed nil))
      (unwind-protect
          (progn
            (make-directory package-user-dir t)
@@ -162,6 +163,34 @@
   (arch-elpa-bootstrap-test--with-fresh-quickstart
     (set-file-times package-user-dir (seconds-to-time 400))
     (should (arch-elpa-package-quickstart-stale-p))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-rebuild-flag-forces-refresh ()
+  "The rebuild flag makes quickstart stale and a successful refresh clears it."
+  (arch-elpa-bootstrap-test--with-fresh-quickstart
+    (setq arch-elpa-quickstart-rebuild-needed t)
+    (should (arch-elpa-package-quickstart-stale-p))
+    (let ((refreshed 0))
+      (cl-letf (((symbol-function 'arch-elpa--ensure-quickstart-advice) #'ignore)
+                ((symbol-function 'arch-elpa-sync-package-load-paths) #'ignore)
+                ((symbol-function 'native-comp-available-p) #'ignore)
+                ((symbol-function 'package-quickstart-refresh)
+                 (lambda () (cl-incf refreshed))))
+        (should (arch-elpa-refresh-package-quickstart))
+        (should (= refreshed 1))
+        (should-not arch-elpa-quickstart-rebuild-needed)
+        (should-not (arch-elpa-refresh-package-quickstart))
+        (should (= refreshed 1))))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-failed-refresh-keeps-flag ()
+  "A refresh that signals an error leaves the rebuild request in place."
+  (arch-elpa-bootstrap-test--with-fresh-quickstart
+    (setq arch-elpa-quickstart-rebuild-needed t)
+    (cl-letf (((symbol-function 'arch-elpa--ensure-quickstart-advice) #'ignore)
+              ((symbol-function 'arch-elpa-sync-package-load-paths) #'ignore)
+              ((symbol-function 'package-quickstart-refresh)
+               (lambda () (error "Refresh failed"))))
+      (should-error (arch-elpa-refresh-package-quickstart))
+      (should arch-elpa-quickstart-rebuild-needed))))
 
 (ert-deftest arch-elpa-bootstrap-test-clean-stale-packages-and-load-path ()
   "Clean stale versions and prune older package directories from `load-path'."

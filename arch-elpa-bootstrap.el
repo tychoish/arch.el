@@ -162,6 +162,9 @@ Functions take no arguments."
 (defvar arch-elpa--quickstart-refresh-timer nil
   "Timer used to debounce calls to `package-quickstart-refresh'.")
 
+(defvar arch-elpa-quickstart-rebuild-needed nil
+  "Non-nil when a quickstart load failure requires a forced rebuild.")
+
 (defconst arch-elpa--commit-marker-file ".elpaish-commit"
   "Filename inside an installed package directory caching build commit info.")
 
@@ -678,7 +681,8 @@ boilerplate."
 (defun arch-elpa-package-quickstart-stale-p ()
   "Return non-nil when `package-quickstart-file' or its .elc is missing or stale."
   (let ((elc (concat (file-name-sans-extension package-quickstart-file) ".elc")))
-    (or (not (file-exists-p package-quickstart-file))
+    (or arch-elpa-quickstart-rebuild-needed
+        (not (file-exists-p package-quickstart-file))
         (not (file-exists-p elc))
         (time-less-p
          (file-attribute-modification-time (file-attributes elc))
@@ -713,6 +717,7 @@ Returns non-nil when quickstart was refreshed."
     (arch-elpa--ensure-quickstart-advice)
     (arch-elpa-sync-package-load-paths)
     (package-quickstart-refresh)
+    (setq arch-elpa-quickstart-rebuild-needed nil)
     (when (and (fboundp 'native-comp-available-p)
                (native-comp-available-p)
                (boundp 'package-quickstart-file)
