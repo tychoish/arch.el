@@ -20,6 +20,7 @@
 (require 'package)
 (require 'seq)
 (require 'subr-x)
+(require 'annotated-completing-read)
 
 (declare-function package--description-file "package" (dir))
 (declare-function package--reload-previously-loaded "package" (pkg-desc &optional warn))
@@ -27,7 +28,6 @@
 (declare-function package-read-all-archive-contents "package" ())
 (declare-function package-upgrade "package" (name))
 (declare-function package-reinstall "package" (pkg))
-(declare-function annotated-completing-read "annotated-completing-read" (table &rest args))
 (declare-function elpaish-install--package-quickstart-refresh-optimize "elpaish-install" (orig-fn &rest args))
 (declare-function elpaish-recipe-p "elpaish" (object))
 (declare-function elpaish-recipe-name "elpaish" (recipe))
@@ -1630,13 +1630,10 @@ When PKG is nil, uses the package at point or prompts with completion."
                 (user-error "No packages available to retry"))
               (let* ((default-pkg (caar table))
                      (choice
-                      (if (fboundp 'annotated-completing-read)
-                          (annotated-completing-read table
-                                                     :prompt "Retry/reinstall package: "
-                                                     :default default-pkg
-                                                     :require-match t)
-                        (completing-read "Retry/reinstall package: "
-                                         table nil t nil nil default-pkg))))
+                      (annotated-completing-read table
+                                                 :prompt "Retry/reinstall package: "
+                                                 :default default-pkg
+                                                 :require-match t)))
                 (intern (string-trim choice))))))))
     (if (functionp arch-elpa--progress-control-fn)
         (funcall arch-elpa--progress-control-fn :retry-package target)
@@ -1768,9 +1765,7 @@ When PKG is nil, uses the package at point or prompts with completion."
             ("Rebuild local package" "Recompile local recipe directory" . arch-elpa-rebuild-local-package)
             ("Reactivate installed packages" "Reload installed packages in this Emacs" . arch-elpa-reactivate-packages)
             ("Quit progress window" "[q] Dismiss progress window" . arch-elpa-progress-quit)))
-         (choice (if (fboundp 'annotated-completing-read)
-                     (annotated-completing-read actions :prompt "Arch ELPA Action: ")
-                   (completing-read "Arch ELPA Action: " actions nil t)))
+         (choice (annotated-completing-read actions :prompt "Arch ELPA Action: "))
          (cmd (if (symbolp choice)
                   choice
                 (or (cdr-safe (cdr-safe (assoc choice actions)))
@@ -2916,10 +2911,8 @@ With prefix argument SYNC, run synchronously."
                              (cons (symbol-name g)
                                    (format "%d packages [%s]" (length pkgs) pol))))
                          groups))
-          (choice (if (fboundp 'annotated-completing-read)
-                      (annotated-completing-read
-                       table :prompt "Upgrade package group: " :require-match t)
-                    (completing-read "Upgrade package group: " table nil t))))
+          (choice (annotated-completing-read
+                   table :prompt "Upgrade package group: " :require-match t)))
      (list (intern choice) current-prefix-arg)))
   (let ((pkgs (arch-elpa-get-group-packages group)))
     (unless pkgs
@@ -2948,13 +2941,10 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
                                              (length upgrade-pkgs)))
                      ("all"       . ,(format "All packages defined in repository (%d)"
                                              all-count))))
-            (choice (if (fboundp 'annotated-completing-read)
-                        (annotated-completing-read table
-                                                   :prompt "Install local packages: "
-                                                   :default "installed"
-                                                   :require-match t)
-                      (completing-read "Install local packages: "
-                                       table nil t nil nil "installed"))))
+            (choice (annotated-completing-read table
+                                               :prompt "Install local packages: "
+                                               :default "installed"
+                                               :require-match t)))
        (list (intern (downcase (string-trim choice)))
              :sync (and current-prefix-arg (not (equal current-prefix-arg '(16))))
              :async (or (null current-prefix-arg) (equal current-prefix-arg '(16)))
@@ -3028,14 +3018,10 @@ control execution."
                             names))
             (multi current-prefix-arg)
             (prompt (if multi "Install local package(s): " "Install local package: "))
-            (choice (if (fboundp 'annotated-completing-read)
-                        (annotated-completing-read table
-                                                   :prompt prompt
-                                                   :require-match t
-                                                   :multiple (and multi t))
-                      (if multi
-                          (completing-read-multiple prompt table nil t)
-                        (completing-read prompt table nil t)))))
+            (choice (annotated-completing-read table
+                                               :prompt prompt
+                                               :require-match t
+                                               :multiple (and multi t))))
        (list (if (listp choice)
                  (seq-map (lambda (c) (intern (string-trim c))) choice)
                (intern (string-trim choice)))
@@ -3100,8 +3086,37 @@ symbol (`installed', `upgrade', `all').  OPTIONS are passed to
 (defun arch-elpa-upgrade-local (&optional scope &rest options)
   "Build and upgrade local ELPAish repository packages for SCOPE.
 SCOPE defaults to `upgrade'; OPTIONS are passed to
-`arch-elpa-install-local-packages'."
-  (interactive)
+`arch-elpa-install-local-packages'.  Interactively, prompt with
+`annotated-completing-read' for the scope and execution mode."
+  (interactive
+   (progn
+     (arch-elpa--ensure-recipes-loaded)
+     (let* ((upgrade-pkgs (seq-filter #'arch-elpa--resolve-recipe
+                                      (or (arch-elpa--get-upgrade-packages)
+                                          arch-elpa-upgrade-packages-list)))
+            (installed-pkgs (seq-filter #'arch-elpa--resolve-recipe
+                                        arch-elpa-packages-list))
+            (table `(("upgrade"        . ,(format "Upgrade local packages asynchronously (%d)"
+                                                  (length upgrade-pkgs)))
+                     ("upgrade-sync"   . ,(format "Upgrade local packages synchronously (%d)"
+                                                  (length upgrade-pkgs)))
+                     ("reinstall"      . ,(format "Force rebuild and reinstall upgrade packages (%d)"
+                                                  (length upgrade-pkgs)))
+                     ("installed"      . ,(format "Upgrade installed catalog packages asynchronously (%d)"
+                                                  (length installed-pkgs)))
+                     ("installed-sync" . ,(format "Upgrade installed catalog packages synchronously (%d)"
+                                                  (length installed-pkgs)))))
+            (choice (annotated-completing-read table
+                                               :prompt "Upgrade local packages: "
+                                               :default "upgrade"
+                                               :require-match t)))
+       (pcase choice
+         ("upgrade"        '(upgrade :async t))
+         ("upgrade-sync"   '(upgrade :sync t))
+         ("reinstall"      '(upgrade :async t :force t))
+         ("installed"      '(installed :async t))
+         ("installed-sync" '(installed :sync t))
+         (_                '(upgrade :async t))))))
   (apply #'arch-elpa-install-local-packages (or scope 'upgrade) options))
 
 ;;;###autoload
@@ -3114,9 +3129,7 @@ STREAM defaults to `snapshot' (or `elpaish-release-mode')."
      (let* ((pkgs (delete-dups
                    (append (map-keys elpaish-registry)
                            (mapcar #'symbol-name arch-elpa-packages-list))))
-            (choice (if (fboundp 'annotated-completing-read)
-                        (annotated-completing-read pkgs :prompt "Rebuild local package: ")
-                      (completing-read "Rebuild local package: " pkgs nil t))))
+            (choice (annotated-completing-read pkgs :prompt "Rebuild local package: ")))
        (list (intern choice)))))
   (arch-elpa--ensure-recipes-loaded)
   (let* ((pkg-sym (if (stringp pkg) (intern pkg) pkg))

@@ -330,5 +330,53 @@
         (should (equal installed-artifact
                        '(localpkg "/tmp/mock-repo/localpkg-1.0.el")))))))
 
+(ert-deftest arch-elpa-bootstrap-test-replacement-commands-autoloaded-and-interactive ()
+  "All `arch-elpa-*' replacement commands have autoload cookies and are interactive."
+  (let* ((src-dir (file-name-directory (or (locate-library "arch-elpa-bootstrap")
+                                           "/home/tychoish/src/arch.el/arch-elpa-bootstrap.el")))
+         (boot-file (expand-file-name "arch-elpa-bootstrap.el" src-dir))
+         (temp-ld (make-temp-file "arch-autoloads-" nil ".el"))
+         (cmds '(arch-elpa-install-packages
+                 arch-elpa-upgrade-packages
+                 arch-elpa-reinstall-packages
+                 arch-elpa-upgrade-group
+                 arch-elpa-install-local
+                 arch-elpa-install-local-package
+                 arch-elpa-install-local-packages
+                 arch-elpa-upgrade-local
+                 arch-elpa-rebuild-local-package
+                 arch-elpa-toggle-reinstall-mode
+                 arch-elpa-cancel
+                 arch-elpa-reactivate-packages
+                 arch-elpa-refresh-package-quickstart
+                 arch-elpa-clean-stale-packages
+                 arch-elpa-progress-mode)))
+    (unwind-protect
+        (progn
+          (when (fboundp 'loaddefs-generate)
+            (loaddefs-generate (list src-dir) temp-ld nil nil nil t)
+            (let ((contents (with-temp-buffer
+                              (insert-file-contents temp-ld)
+                              (buffer-string))))
+              (dolist (cmd cmds)
+                (should (string-match-p
+                         (format "(autoload '%s " (regexp-quote (symbol-name cmd)))
+                         contents)))))
+          (should (file-exists-p boot-file))
+          (dolist (cmd cmds)
+            (should (fboundp cmd))
+            (should (commandp cmd))
+            (should (interactive-form cmd)))
+          (let (captured)
+            (cl-letf (((symbol-function 'arch-elpa--ensure-recipes-loaded) #'ignore)
+                      ((symbol-function 'annotated-completing-read)
+                       (lambda (&rest _) "reinstall"))
+                      ((symbol-function 'arch-elpa-install-local-packages)
+                       (lambda (&rest args) (setq captured args))))
+              (call-interactively #'arch-elpa-upgrade-local)
+              (should (equal captured '(upgrade :async t :force t))))))
+      (when (file-exists-p temp-ld)
+        (delete-file temp-ld)))))
+
 (provide 'test-arch-elpa-bootstrap)
 ;;; test-arch-elpa-bootstrap.el ends here
