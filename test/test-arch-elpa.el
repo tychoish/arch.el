@@ -242,5 +242,118 @@
                   (when (buffer-live-p buf) (kill-buffer buf)))))))
       (delete-directory tmp t))))
 
+(ert-deftest arch-elpa-test-elpaish-registry-provenance-and-filters ()
+  "arch-elpa surfaces elpaish-registry provenance when loaded and stays safe when unbound."
+  (let ((arch-elpa-packages-list nil)
+        (arch-elpa-upgrade-packages-list nil))
+    ;; Unbound elpaish-registry works cleanly
+    (arch-elpa-test--with-package-state
+        `((alpha . (,(arch-elpa-test--desc "1.0" "melpa" "alpha pkg"))))
+        nil
+      (let ((pkg (arch-elpa--pkg-for-name 'alpha)))
+        (should-not (arch-elpa-pkg-elpaish-recipe-p pkg))
+        (should-not (arch-elpa--filter-elpaish-recipe-p pkg))
+        (should (equal (arch-elpa--format-archive pkg) "melpa"))))
+    ;; Bound elpaish-registry populates provenance, archive tag, filter, and info
+    (let ((orig-bound (boundp 'elpaish-registry))
+          (orig-val (and (boundp 'elpaish-registry) (symbol-value 'elpaish-registry)))
+          (tbl (make-hash-table :test #'equal))
+          (arch-elpa-packages-list '(alpha))
+          (arch-elpa-upgrade-packages-list '(alpha)))
+      (setf (map-elt tbl "alpha") '(:mock-recipe alpha))
+      (setf (map-elt tbl "uninstalled-local") '(:mock-recipe local))
+      (unwind-protect
+          (progn
+            (set 'elpaish-registry tbl)
+            (cl-letf (((symbol-function 'elpaish-recipe-summary)
+                       (lambda (r) (format "Summary for %s" (cadr r))))
+                      ((symbol-function 'elpaish-recipe-repository-path)
+                       (lambda (r) (format "/src/%s" (cadr r))))
+                      ((symbol-function 'elpaish-recipe-origin)
+                       (lambda (_r) 'tychoish))
+                      ((symbol-function 'elpaish--local-repo-path)
+                       (lambda (r) (format "/local/%s" (cadr r)))))
+              (arch-elpa-test--with-package-state
+                  `((alpha . (,(arch-elpa-test--desc "1.0" "melpa" "alpha pkg"))))
+                  nil
+                (should (equal (arch-elpa--all-names) '(alpha uninstalled-local)))
+                (let ((alpha-pkg (arch-elpa--pkg-for-name 'alpha))
+                      (local-pkg (arch-elpa--pkg-for-name 'uninstalled-local)))
+                  (should (arch-elpa-pkg-elpaish-recipe-p alpha-pkg))
+                  (should (arch-elpa-pkg-elpaish-configured-p alpha-pkg))
+                  (should (arch-elpa-pkg-elpaish-upgrade-p alpha-pkg))
+                  (should (equal (arch-elpa--format-archive alpha-pkg) "melpa [elpaish]"))
+                  (should (arch-elpa--filter-elpaish-recipe-p alpha-pkg))
+                  (should (arch-elpa-pkg-elpaish-recipe-p local-pkg))
+                  (should (equal (arch-elpa-pkg-archive local-pkg) "elpaish"))
+                  (should (equal (arch-elpa--format-archive local-pkg) "elpaish"))
+                  (should (equal (arch-elpa-pkg-summary local-pkg) "Summary for local")))
+                (arch-depgraph-clear 'elpa)
+                (arch-elpa-show-info 'alpha)
+                (let ((buf (get-buffer "*arch-elpa-info<alpha>*")))
+                  (unwind-protect
+                      (with-current-buffer buf
+                        (let ((str (buffer-string)))
+                          (should (string-match-p "elpaish-recipe: true" str))
+                          (should (string-match-p "elpaish-source: /local/alpha" str))
+                          (should (string-match-p "elpaish-origin: tychoish" str))))
+                    (when (buffer-live-p buf) (kill-buffer buf)))))))
+        (if orig-bound
+            (set 'elpaish-registry orig-val)
+          (makunbound 'elpaish-registry))))))
+
+(ert-deftest arch-elpa-test-list-marked-batch-uses-hitl-plan ()
+  "Marked install/remove/upgrade execute through `arch-elpa' `hitl-plan'."
+  (let* ((tmp-plan-dir (make-temp-file "arch-elpa-marked-plan-" t))
+         (hitl-plan-directory tmp-plan-dir)
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (arch-elpa--active-plan nil)
+         (arch-elpa--active-cancel-handle nil)
+         (arch-elpa-bootstrap-finished-functions nil)
+         (arch-bury-progress-buffers t)
+         (pkg-desc (arch-elpa-test--desc "1.0" "melpa" "foo" nil "/tmp/foo-1.0"))
+         (ops-log nil))
+    (unwind-protect
+        (arch-elpa-test--with-package-state
+            `((foo . (,pkg-desc)))
+            `((bar . (,(arch-elpa-test--desc "1.0" "melpa" "bar"))))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                    ((symbol-function 'package-initialize) #'ignore)
+                    ((symbol-function 'arch-elpa--process-package)
+                     (lambda (pkg action &rest _)
+                       (push (list pkg action) ops-log)
+                       (list :pkg pkg :status :installed :to "1.0")))
+                    ((symbol-function 'package-delete)
+                     (lambda (desc &rest _)
+                       (push (list (or (package-desc-name desc)
+                                       (when (eq desc pkg-desc) 'foo))
+                                   'deleted)
+                             ops-log)))
+                    ((symbol-function 'arch-elpa-flush-package-quickstart) #'ignore)
+                    ((symbol-function 'arch-elpa-clean-stale-packages) (lambda (&rest _) 0)))
+            (with-temp-buffer
+              (arch-elpa-list-mode)
+              (setf (map-elt arch-elpa--marked 'bar) t)
+              (arch-elpa-list-install-marked)
+              (should (member '(bar install) ops-log))
+              (should-not (map-keys arch-elpa--marked))
+              (setf (map-elt arch-elpa--marked 'foo) t)
+              (arch-elpa-list-remove-marked)
+              (should (member '(foo deleted) ops-log)))))
+      (dolist (b (buffer-list))
+        (when (string-prefix-p "*hitl-plan: " (buffer-name b))
+          (with-current-buffer b
+            (setq-local kill-buffer-query-functions nil))
+          (kill-buffer b)))
+      (delete-directory tmp-plan-dir t))))
+
+(ert-deftest arch-elpa-test-list-menu-keys-unique ()
+  "arch-elpa-list-menu has no duplicate or prefix-conflicting keys."
+  (require 'test-helper)
+  (let ((keys (transient-test/collect-keys 'arch-elpa-list-menu)))
+    (should keys)
+    (should-not (transient-test/duplicate-keys keys))
+    (should-not (transient-test/key-prefix-conflicts keys))))
+
 (provide 'arch-elpa-test)
 ;;; arch-elpa-test.el ends here

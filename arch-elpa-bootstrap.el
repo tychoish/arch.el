@@ -21,6 +21,11 @@
 (require 'seq)
 (require 'subr-x)
 (require 'annotated-completing-read)
+(require 'hitl-plan)
+(require 'hitl-plan-ui)
+
+(declare-function arch-elpa-show-info "arch-elpa" (pkg-name))
+(declare-function elpaish--local-repo-path "elpaish" (recipe))
 
 (declare-function package--description-file "package" (dir))
 (declare-function package--reload-previously-loaded "package" (pkg-desc &optional warn))
@@ -751,20 +756,11 @@ result plists) and ACTION (symbol, \\='upgrade or \\='install)."
 (defvar arch-elpa--active-cancel-handle nil
   "Cancellation handle function for active async package operation.")
 
-(defvar-local arch-elpa--progress-last-active nil
-  "Most recently displayed active stage or package.")
+(defvar arch-elpa--active-plan nil
+  "Currently active `hitl-plan' for ELPA bootstrap/upgrade operations.")
 
-(defvar-local arch-elpa--progress-context nil
-  "Context plist for restarting or continuing the current progress operation.")
-
-(defvar-local arch-elpa--progress-step-fn nil
-  "Step function for resuming progress execution.")
-
-(defvar-local arch-elpa--progress-control-fn nil
-  "Control dispatcher function for mutating active progress execution state.")
-
-(defconst arch-elpa--progress-buffer-name "*Arch ELPA Progress*"
-  "Buffer name used for interactive ELPA install and upgrade progress.")
+(defvar arch-elpa--plan-sessions (make-hash-table :test #'equal)
+  "Runtime session state for `arch-elpa' `hitl-plan' executions keyed by plan ID.")
 
 (defun arch-elpa--require-elpaish ()
   "Ensure optional `elpaish' recipe and build functions are loaded."
@@ -1471,492 +1467,11 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
                      (map-elt elpaish-registry pkg)))
         "elpaish")))
 
-(defun arch-elpa--reorder-entries (entries)
-  "Return ENTRIES reordered with up-to-date packages first and work items last."
-  (let ((up-to-date nil)
-        (work-items nil))
-    (dolist (entry entries)
-      (if (plist-get (nth 4 entry) :up-to-date)
-          (push entry up-to-date)
-        (push entry work-items)))
-    (append (nreverse up-to-date) (nreverse work-items))))
-
 (defun arch-elpa--display-progress-buffer (buffer)
   "Display or bury progress BUFFER according to `arch-bury-progress-buffers'."
   (if (bound-and-true-p arch-bury-progress-buffers)
       (bury-buffer buffer)
     (display-buffer buffer)))
-
-(defvar arch-elpa-progress-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "g") #'arch-elpa-progress-restart)
-    (define-key map (kbd "R") #'arch-elpa-progress-retry-package)
-    (define-key map (kbd "c") #'arch-elpa-progress-continue)
-    (define-key map (kbd "r") #'arch-elpa-progress-continue)
-    (define-key map (kbd "p") #'arch-elpa-progress-toggle-pause)
-    (define-key map (kbd "SPC") #'arch-elpa-progress-toggle-pause)
-    (define-key map (kbd "P") #'arch-elpa-progress-pause)
-    (define-key map (kbd "+") #'arch-elpa-progress-slow-down)
-    (define-key map (kbd "=") #'arch-elpa-progress-slow-down)
-    (define-key map (kbd ">") #'arch-elpa-progress-slow-down)
-    (define-key map (kbd "s") #'arch-elpa-progress-slow-down)
-    (define-key map (kbd "-") #'arch-elpa-progress-speed-up)
-    (define-key map (kbd "<") #'arch-elpa-progress-speed-up)
-    (define-key map (kbd "d") #'arch-elpa-progress-set-delay)
-    (define-key map (kbd "i") #'arch-elpa-progress-toggle-confirm)
-    (define-key map (kbd "C") #'arch-elpa-progress-toggle-confirm)
-    (define-key map (kbd "w") #'arch-elpa-progress-set-workers)
-    (define-key map (kbd "C-g") #'arch-elpa-progress-soft-quit)
-    (define-key map (kbd "q") #'arch-elpa-progress-quit)
-    (define-key map (kbd "x") #'arch-elpa-progress-cancel)
-    (define-key map (kbd "k") #'arch-elpa-progress-cancel)
-    (define-key map (kbd "m") #'arch-elpa-progress-menu)
-    (define-key map (kbd "?") #'arch-elpa-progress-menu)
-    map)
-  "Keymap for `arch-elpa-progress-mode'.")
-
-;;;###autoload
-(define-derived-mode arch-elpa-progress-mode special-mode "Arch-ELPA"
-  "Major mode for Arch ELPA package installation and upgrade progress."
-  (setq-local truncate-lines t)
-  (setq buffer-undo-list t)
-  (setq-local revert-buffer-function
-              (lambda (_ignore-auto _noconfirm) (arch-elpa-progress-restart)))
-  (setq-local mode-line-format
-              '(" " mode-line-buffer-identification
-                "  [" (:eval (or (and (boundp 'arch-elpa--progress-context)
-                                      (plist-get arch-elpa--progress-context :global-state))
-                                 "Arch-ELPA"))
-                "] "
-                mode-line-end-spaces)))
-
-(defun arch-elpa-progress-soft-quit ()
-  "Dismiss transient input without canceling the package operation."
-  (interactive)
-  (message "Operation continues; use x to cancel."))
-
-(defun arch-elpa--progress-query-kill ()
-  "Prevent accidental buffer kill during an active ELPA upgrade."
-  (if (and (bound-and-true-p arch-elpa--active-cancel-handle)
-           (plist-get arch-elpa--progress-context :running))
-      (when (yes-or-no-p "An Arch ELPA package operation is in progress; abort? ")
-        (arch-elpa-cancel)
-        t)
-    t))
-
-(defun arch-elpa-progress-quit ()
-  "Quit progress window, querying if an operation is active."
-  (interactive)
-  (if (and (bound-and-true-p arch-elpa--active-cancel-handle)
-           (plist-get arch-elpa--progress-context :running))
-      (when (yes-or-no-p "An Arch ELPA package operation is in progress; abort? ")
-        (arch-elpa-cancel)
-        (quit-window))
-    (quit-window)))
-
-(defun arch-elpa-progress-cancel ()
-  "Cancel the running Arch ELPA package operation."
-  (interactive)
-  (if (and (bound-and-true-p arch-elpa--active-cancel-handle)
-           (plist-get arch-elpa--progress-context :running))
-      (when (yes-or-no-p "Cancel current Arch ELPA package operation? ")
-        (arch-elpa-cancel)
-        (message "[arch-elpa] Operation canceled."))
-    (message "[arch-elpa] No active package operation to cancel.")))
-
-(defun arch-elpa-progress-restart (&optional _ignore-auto noconfirm)
-  "Restart package operation using stored context.
-Ask for confirmation unless NOCONFIRM is non-nil."
-  (interactive)
-  (if-let* ((ctx arch-elpa--progress-context))
-      (when (or noconfirm
-                (yes-or-no-p "Restart the Arch ELPA package operation? "))
-        (let ((pkgs (plist-get ctx :pkgs))
-              (refresh (plist-get ctx :refresh))
-              (sync (plist-get ctx :sync))
-              (delay (plist-get ctx :delay))
-              (callback (plist-get ctx :callback))
-              (action (plist-get ctx :action))
-              (stream (plist-get ctx :stream))
-              (confirm (plist-get ctx :confirm))
-              (cleanup (plist-get ctx :cleanup))
-              (workers (plist-get ctx :workers))
-              (force (plist-get ctx :force)))
-          (when (and (bound-and-true-p arch-elpa--active-cancel-handle)
-                     (plist-get ctx :running))
-            (arch-elpa-cancel))
-          (arch-elpa--upgrade-run pkgs refresh sync delay callback action
-                                  :stream stream :confirm confirm :cleanup cleanup
-                                  :workers workers :force force)))
-    (user-error "No previous package operation context found to restart")))
-
-(defun arch-elpa-progress--package-at-point ()
-  "Return the package symbol associated with the line at point, or nil."
-  (or (get-text-property (point) 'arch-elpa-package)
-      (get-text-property (line-beginning-position) 'arch-elpa-package)))
-
-(defun arch-elpa-progress-retry-package (&optional pkg)
-  "Retry or reinstall a single package PKG in the progress buffer.
-When PKG is nil, uses the package at point or prompts with completion."
-  (interactive)
-  (let* ((at-point (and (null pkg) (arch-elpa-progress--package-at-point)))
-         (ctx arch-elpa--progress-context)
-         (entries (when (functionp arch-elpa--progress-control-fn)
-                    (funcall arch-elpa--progress-control-fn :list-entries)))
-         (target
-          (cond
-           (pkg (if (symbolp pkg) pkg (intern (format "%s" pkg))))
-           (at-point at-point)
-           ((null ctx)
-            (user-error "No package operation context found"))
-           (t
-            (let* ((ordered
-                    (if entries
-                        (append
-                         (seq-filter (lambda (e) (string= (nth 1 e) "[!]")) entries)
-                         (seq-remove (lambda (e) (string= (nth 1 e) "[!]")) entries))
-                      (seq-map (lambda (p) (list p "[ ]" nil nil nil))
-                               (plist-get ctx :pkgs))))
-                   (table
-                    (seq-map (lambda (e)
-                               (cons (symbol-name (car e))
-                                     (string-trim
-                                      (format "%s %s"
-                                              (or (nth 1 e) "")
-                                              (or (nth 3 e) "")))))
-                             ordered)))
-              (unless table
-                (user-error "No packages available to retry"))
-              (let* ((default-pkg (caar table))
-                     (choice
-                      (annotated-completing-read table
-                                                 :prompt "Retry/reinstall package: "
-                                                 :default default-pkg
-                                                 :require-match t)))
-                (intern (string-trim choice))))))))
-    (if (functionp arch-elpa--progress-control-fn)
-        (funcall arch-elpa--progress-control-fn :retry-package target)
-      (unless ctx
-        (user-error "No package operation context found"))
-      (let* ((action (plist-get ctx :action))
-             (retry-act (if (eq action 'repo-install) 'repo-install 'reinstall)))
-        (arch-elpa--upgrade-run (list target) nil
-                                (plist-get ctx :sync)
-                                (plist-get ctx :delay)
-                                nil
-                                retry-act
-                                :stream (plist-get ctx :stream)
-                                :confirm (plist-get ctx :confirm)
-                                :cleanup (plist-get ctx :cleanup)
-                                :workers (plist-get ctx :workers))))))
-
-(defun arch-elpa-progress-pause ()
-  "Pause the active Arch ELPA package operation."
-  (interactive)
-  (if (plist-get arch-elpa--progress-context :running)
-      (progn
-        (setf (plist-get arch-elpa--progress-context :paused) t)
-        (when (functionp arch-elpa--progress-control-fn)
-          (funcall arch-elpa--progress-control-fn :pause))
-        (message "[arch-elpa] Package operation paused."))
-    (message "[arch-elpa] No active package operation to pause.")))
-
-(defun arch-elpa-progress-continue ()
-  "Resume or step current package operation immediately."
-  (interactive)
-  (if (and (or arch-elpa--progress-control-fn arch-elpa--progress-step-fn)
-           (plist-get arch-elpa--progress-context :running))
-      (progn
-        (setf (plist-get arch-elpa--progress-context :paused) nil)
-        (message "[arch-elpa] Continuing package operation...")
-        (if (functionp arch-elpa--progress-control-fn)
-            (funcall arch-elpa--progress-control-fn :resume)
-          (funcall arch-elpa--progress-step-fn)))
-    (message "[arch-elpa] Operation is not paused or already finished.")))
-
-(defun arch-elpa-progress-toggle-pause ()
-  "Toggle pause and resume on the active Arch ELPA package operation."
-  (interactive)
-  (if (not (plist-get arch-elpa--progress-context :running))
-      (message "[arch-elpa] No active package operation.")
-    (if (plist-get arch-elpa--progress-context :paused)
-        (arch-elpa-progress-continue)
-      (arch-elpa-progress-pause))))
-
-(defun arch-elpa-progress-set-delay (delay)
-  "Set inter-step yield DELAY (in seconds) for the current operation."
-  (interactive
-   (list (read-number "Yield delay between steps (seconds): "
-                      (or (plist-get arch-elpa--progress-context :delay)
-                          arch-elpa-yield-delay
-                          0.005))))
-  (let ((new-delay (max 0.0 (float delay))))
-    (when arch-elpa--progress-context
-      (setf (plist-get arch-elpa--progress-context :delay) new-delay))
-    (when (functionp arch-elpa--progress-control-fn)
-      (funcall arch-elpa--progress-control-fn :set-delay new-delay))
-    (message "[arch-elpa] Set inter-step delay to %.3fs." new-delay)
-    new-delay))
-
-(defun arch-elpa-progress-slow-down (&optional factor)
-  "Increase yield delay between steps, multiplied by FACTOR (default 2.0)."
-  (interactive)
-  (let* ((cur (or (plist-get arch-elpa--progress-context :delay)
-                  arch-elpa-yield-delay
-                  0.005))
-         (mult (if (numberp factor) (max 1.1 (float factor)) 2.0)))
-    (arch-elpa-progress-set-delay (max 0.1 (* cur mult)))))
-
-(defun arch-elpa-progress-speed-up (&optional factor)
-  "Decrease yield delay between steps, divided by FACTOR (default 2.0)."
-  (interactive)
-  (let* ((cur (or (plist-get arch-elpa--progress-context :delay)
-                  arch-elpa-yield-delay
-                  0.005))
-         (div (if (numberp factor) (max 1.1 (float factor)) 2.0))
-         (min-delay (min 0.005 (or arch-elpa-yield-delay 0.005))))
-    (arch-elpa-progress-set-delay (max min-delay (/ (float cur) div)))))
-
-(defun arch-elpa-progress-toggle-confirm ()
-  "Toggle intermediate confirmation prompts for the current operation."
-  (interactive)
-  (let ((new-val (not (plist-get arch-elpa--progress-context :confirm))))
-    (when arch-elpa--progress-context
-      (setf (plist-get arch-elpa--progress-context :confirm) new-val))
-    (when (functionp arch-elpa--progress-control-fn)
-      (funcall arch-elpa--progress-control-fn :set-confirm new-val))
-    (message "[arch-elpa] Intermediate confirmation %s."
-             (if new-val "enabled" "disabled"))
-    new-val))
-
-(defun arch-elpa-progress-set-workers (workers)
-  "Set sprite build WORKERS concurrency limit for the current operation."
-  (interactive
-   (list (read-number "Sprite build workers (1+): "
-                      (or (plist-get arch-elpa--progress-context :workers)
-                          (arch-elpa--resolve-local-workers)))))
-  (let ((new-workers (max 1 (truncate workers))))
-    (when arch-elpa--progress-context
-      (setf (plist-get arch-elpa--progress-context :workers) new-workers))
-    (when (functionp arch-elpa--progress-control-fn)
-      (funcall arch-elpa--progress-control-fn :set-workers new-workers))
-    (message "[arch-elpa] Set sprite build workers to %d." new-workers)
-    new-workers))
-
-(defun arch-elpa-progress-menu ()
-  "Action menu for Arch ELPA package progress buffer."
-  (interactive)
-  (let* ((actions
-          '(("Pause / Resume operation" "[p/SPC] Toggle pause state" . arch-elpa-progress-toggle-pause)
-            ("Continue / Step operation" "[c/r] Continue from pause or single step" . arch-elpa-progress-continue)
-            ("Pause operation" "[P] Immediately pause execution" . arch-elpa-progress-pause)
-            ("Slow down execution" "[+/>/s] Increase yield delay" . arch-elpa-progress-slow-down)
-            ("Speed up execution" "[-/<] Decrease yield delay" . arch-elpa-progress-speed-up)
-            ("Set yield delay" "[d] Set custom yield delay seconds" . arch-elpa-progress-set-delay)
-            ("Toggle intermediate confirmation" "[i/C] Step-by-step confirmation" . arch-elpa-progress-toggle-confirm)
-            ("Set sprite build workers" "[w] Adjust concurrent sprite builds" . arch-elpa-progress-set-workers)
-            ("Toggle reinstall mode" "Force reinstall on subsequent upgrades" . arch-elpa-toggle-reinstall-mode)
-            ("Retry / reinstall package" "[R] Reinstall or retry package at point" . arch-elpa-progress-retry-package)
-            ("Restart operation" "[g] Restart current package operation" . arch-elpa-progress-restart)
-            ("Cancel operation" "[x/k] Cancel package operation" . arch-elpa-progress-cancel)
-            ("Install local packages" "Build and install registered recipes" . arch-elpa-install-local-packages)
-            ("Clean stale packages" "Remove older duplicate versions" . arch-elpa-clean-stale-packages)
-            ("Rebuild local package" "Recompile local recipe directory" . arch-elpa-rebuild-local-package)
-            ("Reactivate installed packages" "Reload installed packages in this Emacs" . arch-elpa-reactivate-packages)
-            ("Quit progress window" "[q] Dismiss progress window" . arch-elpa-progress-quit)))
-         (choice (annotated-completing-read actions :prompt "Arch ELPA Action: "))
-         (cmd (if (symbolp choice)
-                  choice
-                (or (cdr-safe (cdr-safe (assoc choice actions)))
-                    (map-elt actions choice)))))
-    (when cmd
-      (call-interactively cmd))))
-
-(defun arch-elpa--render-progress (buffer entries refresh-state quickstart-state
-                                          &optional global-state active-pkg action stats cleanup-state)
-  "Render progress ENTRIES and stage states in BUFFER.
-REFRESH-STATE and QUICKSTART-STATE are stage markers; GLOBAL-STATE labels
-engine status, ACTIVE-PKG marks the active package, ACTION identifies the
-operation, STATS provides timing/options, and CLEANUP-STATE labels cleanup."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (let* ((inhibit-read-only t)
-             (active-pos nil)
-             (win (get-buffer-window buffer t))
-             (old-point (and win (window-point win)))
-             (ctx arch-elpa--progress-context)
-             (active-key (or (plist-get ctx :active-archive)
-                             active-pkg
-                             (and (string= refresh-state "[...]") 'refresh)
-                             (and (string= quickstart-state "[...]") 'quickstart)))
-             (op-title (pcase action
-                         ('install "installation")
-                         ('repo-install "repository installation")
-                         ('reinstall "reinstallation")
-                         (_ "upgrade")))
-             (status-lbl (or global-state "Working"))
-             (total-count (length entries))
-             (utd-count (length (seq-filter (lambda (e) (plist-get (nth 4 e) :up-to-date))
-                                            entries)))
-             (work-entries (seq-remove (lambda (e) (plist-get (nth 4 e) :up-to-date))
-                                       entries))
-             (work-total (length work-entries))
-             (work-done (length (seq-filter (lambda (e)
-                                              (member (nth 1 e) '("[x]" "[!]" "[-]")))
-                                            work-entries)))
-             (wall-time (or (plist-get stats :wall-time) (plist-get ctx :wall-time) 0.0))
-             (actual-time (or (plist-get stats :actual-time) (plist-get ctx :actual-time) 0.0))
-             (wait-time (or (plist-get stats :wait-time) (plist-get ctx :wait-time) 0.0))
-             (active-wall-time (or (plist-get stats :active-wall-time)
-                                   (plist-get ctx :active-wall-time)
-                                   (max 0.0 (- wall-time wait-time))))
-             (main-time (or (plist-get stats :main-time) (plist-get ctx :main-time) actual-time))
-             (sprite-time (or (plist-get stats :sprite-time) (plist-get ctx :sprite-time) 0.0))
-             (sprite-times (or (plist-get stats :sprite-times) (plist-get ctx :sprite-times)))
-             (cur-delay (or (plist-get stats :delay) (plist-get ctx :delay) arch-elpa-yield-delay 0.005))
-             (cur-confirm (if (plist-member stats :confirm)
-                              (plist-get stats :confirm)
-                            (plist-get ctx :confirm)))
-             (cur-workers (if (eq action 'repo-install)
-                              (or (plist-get stats :workers) (plist-get ctx :workers) 1)
-                            1))
-             (active-workers (or (plist-get stats :active-workers) 0)))
-        (setq-local header-line-format nil)
-        (when (listp ctx)
-          (setf (plist-get arch-elpa--progress-context :global-state) status-lbl))
-        (erase-buffer)
-        (insert (propertize (format "Arch ELPA package %s [%s]\n" op-title status-lbl)
-                            'face '(:inherit header-line :weight bold :extend t)))
-        (insert "\n")
-        (insert (propertize "Duration: " 'face 'bold)
-                (format "%s wall (%s actual, %s waiting)\n"
-                        (arch-elpa--format-duration wall-time)
-                        (arch-elpa--format-duration actual-time)
-                        (arch-elpa--format-duration wait-time)))
-        (insert (propertize "Threads:  " 'face 'bold)
-                (format "%s active | main: %s | sprites: %s%s\n"
-                        (arch-elpa--format-duration active-wall-time)
-                        (arch-elpa--format-duration main-time)
-                        (arch-elpa--format-duration sprite-time)
-                        (if sprite-times
-                            (format " (%s)"
-                                    (mapconcat (lambda (entry)
-                                                 (format "%s: %s"
-                                                         (car entry)
-                                                         (arch-elpa--format-duration (cdr entry))))
-                                               sprite-times ", "))
-                          "")))
-        (insert (propertize "Packages: " 'face 'bold)
-                (format "%d total (%d current, %d work item%s: %d done, %d pending)\n"
-                        total-count utd-count work-total (if (= work-total 1) "" "s")
-                        work-done (max 0 (- work-total work-done))))
-        (insert (propertize "Settings: " 'face 'bold)
-                (format "delay: %ss | confirm: %s | workers: %d%s\n\n"
-                        cur-delay
-                        (if cur-confirm "on" "off")
-                        cur-workers
-                        (if (> active-workers 0) (format " (%d active)" active-workers) "")))
-        (dolist (row '((("p/SPC" "pause" 7 7) ("c" "continue" 3 9) ("g" "restart" 3 7))
-                       (("+/-" "delay" 7 7) ("d" "set delay" 3 9) ("i" "confirm" 3 7))
-                       (("R" "retry" 7 7) ("x" "cancel" 3 9) ("q" "quit" 3 7))
-                       (("w" "workers" 7 7) ("?" "menu" 3 9))))
-          (insert " ")
-          (dolist (cell row)
-            (pcase-let ((`(,key ,label ,key-width ,label-width) cell))
-              (insert (propertize (string-pad (format "[%s]" key) key-width)
-                                  'face 'help-key-binding)
-                      "  "
-                      (propertize (string-pad label label-width) 'face 'bold)
-                      "    ")))
-          (insert "\n"))
-        (insert "\n")
-        (unless (eq action 'repo-install)
-          (let ((arch-start (point)))
-            (insert (arch-elpa--archives-summary
-                     (plist-get ctx :initial-archives)
-                     refresh-state
-                     (plist-get ctx :active-archive)))
-            (when-let* ((active-arch (plist-get ctx :active-archive)))
-              (save-excursion
-                (goto-char arch-start)
-                (when (search-forward (format "Downloading archive: %s" active-arch) nil t)
-                  (let ((line-beg (line-beginning-position))
-                        (line-end (line-end-position)))
-                    (setq active-pos line-beg)
-                    (add-face-text-property line-beg line-end 'highlight)))))))
-        (dolist (entry entries)
-          (let* ((pkg (car entry))
-                 (marker (nth 1 entry))
-                 (ver (nth 2 entry))
-                 (detail (nth 3 entry))
-                 (meta (nth 4 entry))
-                 (up-to-date-p (plist-get meta :up-to-date))
-                 (prev-ver (plist-get meta :prev-version))
-                 (to-ver (or (plist-get meta :to) (plist-get meta :target-version)))
-                 (pkg-dur (plist-get meta :duration))
-                 (sprite-target (plist-get meta :sprite-target))
-                 (sprite-dur (plist-get meta :sprite-time))
-                 (src (arch-elpa--package-source pkg))
-                 (line-beg (point)))
-            (insert (format "%s %s: " (arch-elpa--icon-string marker) pkg))
-            (arch-elpa--insert-version-link pkg ver)
-            (when src (insert (format " [%s]" src)))
-            (if up-to-date-p
-                (insert " — current")
-              (when detail (insert (format " — %s" detail))))
-            (let ((has-paren nil))
-              (when pkg-dur
-                (insert (format " (time: %s" (arch-elpa--format-duration pkg-dur)))
-                (setq has-paren t))
-              (when sprite-target
-                (insert (if has-paren ", " " ("))
-                (insert (format "sprite: %s %s"
-                                sprite-target
-                                (arch-elpa--format-duration (or sprite-dur 0.0))))
-                (setq has-paren t))
-              (unless up-to-date-p
-                (when prev-ver
-                  (insert (if has-paren ", " " ("))
-                  (insert "prev: ")
-                  (arch-elpa--insert-version-link pkg prev-ver)
-                  (setq has-paren t))
-                (when (and to-ver (not (equal to-ver prev-ver)))
-                  (insert (if has-paren ", " " ("))
-                  (insert "to: ")
-                  (arch-elpa--insert-version-link pkg to-ver)
-                  (setq has-paren t)))
-              (when has-paren (insert ")")))
-            (let ((line-end (point)))
-              (insert "\n")
-              (put-text-property line-beg (point) 'arch-elpa-package pkg)
-              (when up-to-date-p
-                (add-face-text-property line-beg line-end 'arch-elpa-up-to-date-face)
-                (put-text-property line-beg line-end 'arch-elpa-up-to-date t))
-              (when (or (string= marker "[...]") (eq pkg active-pkg))
-                (setq active-pos line-beg)
-                (put-text-property line-beg (point) 'face 'highlight)))))
-        (let ((q-beg (point)))
-          (insert (format "%s Rebuild package quickstart\n"
-                          (arch-elpa--icon-string quickstart-state)))
-          (when (string= quickstart-state "[...]")
-            (setq active-pos q-beg)
-            (add-face-text-property q-beg (point) 'highlight)))
-        (when cleanup-state
-          (insert (format "  Clean stale packages: %s\n" cleanup-state)))
-        (when (and win (window-live-p win))
-          (if active-pos
-              (when (not (equal active-key arch-elpa--progress-last-active))
-                (set-window-point
-                 win
-                 (save-excursion
-                   (goto-char active-pos)
-                   (forward-line (- (round (* 0.6 (window-body-height win)))))
-                   (point))))
-            (when old-point
-              (set-window-point win (min old-point (point-max))))))
-        (setq arch-elpa--progress-last-active active-key)))
-    (redisplay)))
 
 (defun arch-elpa--rejection-message (reject-val)
   "Return a concise string describing sprite rejection REJECT-VAL."
@@ -1987,733 +1502,539 @@ operation, STATS provides timing/options, and CLEANUP-STATE labels cleanup."
          (cons name (or mtime "not updated"))))
      package-archives)))
 
+;;; `hitl-plan' Domain & Drivers for ELPA Lifecycle
+
+(defun arch-elpa--plan-format-target (target)
+  "Return (SOURCE . LABEL) columns for an `arch-elpa' `hitl-plan' TARGET."
+  (pcase (plist-get target :kind)
+    ('refresh (cons "archives" "Refresh package archive contents"))
+    ('quickstart (cons "quickstart" "Refresh package quickstart and clean stale packages"))
+    (_
+     (let* ((pkg (plist-get target :pkg))
+            (src (or (arch-elpa--package-source pkg) "elpa"))
+            (from (plist-get target :from))
+            (to (plist-get target :to))
+            (ver-str (cond
+                      ((and from to (not (equal from to)))
+                       (format "%s -> %s" from to))
+                      (to (format "%s" to))
+                      (from (format "%s" from))
+                      (t nil))))
+       (cons src (if ver-str (format "%s (%s)" pkg ver-str) (format "%s" pkg)))))))
+
+(defun arch-elpa--plan-visit-target (target &optional other-window)
+  "Open installed directory, local ELPAish repo, or info for TARGET."
+  (pcase (plist-get target :kind)
+    ((or 'refresh 'quickstart) nil)
+    (_
+     (let* ((pkg (plist-get target :pkg))
+            (desc (and (boundp 'package-alist) (cadr (assq pkg package-alist))))
+            (inst-dir (and desc (package-desc-dir desc)))
+            (recipe (arch-elpa--resolve-recipe pkg))
+            (repo-dir (and recipe (fboundp 'elpaish--local-repo-path)
+                           (elpaish--local-repo-path recipe)))
+            (dir (or (and inst-dir (file-directory-p inst-dir) inst-dir)
+                     (and repo-dir (file-directory-p repo-dir) repo-dir))))
+       (cond
+        (dir
+         (if other-window (dired-other-window dir) (dired dir))
+         t)
+        ((fboundp 'arch-elpa-show-info)
+         (arch-elpa-show-info pkg)
+         t))))))
+
+(defun arch-elpa--plan-format-summary (plan)
+  "Return extra summary lines for `arch-elpa' PLAN."
+  (let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
+         (lines nil))
+    (when session
+      (let* ((initial (plist-get session :initial-archives))
+             (refresh-state (or (plist-get session :refresh-state) "[-]"))
+             (active-arch (plist-get session :active-archive))
+             (sprite-times (plist-get session :sprite-times)))
+        (when initial
+          (let ((arch-summary (arch-elpa--archives-summary initial refresh-state active-arch)))
+            (dolist (line (split-string arch-summary "\n" t))
+              (unless (string= line "Package Archives:")
+                (push (cons "Archive" (string-trim line)) lines)))))
+        (when (and (hash-table-p sprite-times) (> (hash-table-count sprite-times) 0))
+          (let ((parts (seq-map (lambda (k)
+                                  (format "%s: %s" k
+                                          (arch-elpa--format-duration (map-elt sprite-times k))))
+                                (sort (map-keys sprite-times) #'string<))))
+            (push (cons "Sprites" (string-join parts ", ")) lines)))))
+    (nreverse lines)))
+
+(defun arch-elpa--plan-session (plan)
+  "Return or initialize the runtime session plist for `arch-elpa' PLAN."
+  (or (map-elt arch-elpa--plan-sessions (hitl-plan-id plan))
+      (let ((session (list :action 'upgrade
+                           :stream 'snapshot
+                           :results nil
+                           :active-builds (make-hash-table :test #'equal)
+                           :sprite-times (make-hash-table :test #'equal)
+                           :leased-targets nil
+                           :idle-targets nil
+                           :targets-requested 0
+                           :targets-initialized nil)))
+        (setf (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)) session)
+        session)))
+
+(defun arch-elpa--plan-record-result (session res)
+  "Append RES to SESSION's results list."
+  (when res
+    (let ((results (plist-get session :results)))
+      (setf (plist-get session :results) (cons res results))
+      (setf (map-elt arch-elpa--plan-sessions
+                     (hitl-plan-id (plist-get session :plan)))
+            session))))
+
+(defun arch-elpa--plan-ensure-targets (plan session remaining-count)
+  "Acquire sprite build targets for repo-install in PLAN and SESSION."
+  (let* ((stats (hitl-plan-async-stats plan))
+         (cur-workers (or (plist-get stats :concurrency)
+                          (plist-get session :workers)
+                          1))
+         (cur-confirm (plist-get stats :confirm))
+         (active-builds (plist-get session :active-builds))
+         (leased (plist-get session :leased-targets))
+         (req-count (or (plist-get session :targets-requested) 0)))
+    (when (and (not cur-confirm)
+               (> cur-workers 1)
+               (fboundp 'elpaish-async-acquire-sprite-targets))
+      (let ((needed (min cur-workers (+ remaining-count (hash-table-count active-builds)))))
+        (when (and (> needed 1) (> needed req-count))
+          (setf (plist-get session :targets-requested) needed
+                (plist-get session :targets-initialized) t)
+          (let ((acquired (condition-case nil
+                              (elpaish-async-acquire-sprite-targets needed)
+                            (error nil)))
+                (idle (plist-get session :idle-targets)))
+            (dolist (tgt acquired)
+              (unless (member tgt leased)
+                (setq leased (append leased (list tgt)))
+                (unless (seq-some (lambda (info) (equal tgt (plist-get info :target)))
+                                  (map-values active-builds))
+                  (setq idle (append idle (list tgt))))))
+            (setf (plist-get session :leased-targets) leased
+                  (plist-get session :idle-targets) idle)))))))
+
+(defun arch-elpa--plan-op-refresh ()
+  "Execute `refresh-archives' operation for current `hitl-plan' step."
+  (let* ((plan hitl-plan-current-plan)
+         (target hitl-plan-current-target)
+         (session (arch-elpa--plan-session plan))
+         (refresh (plist-get target :refresh))
+         (action (or (plist-get session :action) 'upgrade))
+         (package-archives (or (plist-get session :captured-archives) package-archives))
+         (package-archive-priorities (or (plist-get session :captured-priorities)
+                                         (and (boundp 'package-archive-priorities)
+                                              package-archive-priorities))))
+    (unless (or (eq action 'repo-install)
+                (bound-and-true-p package-archive-contents))
+      (package-initialize))
+    (if (not refresh)
+        (progn
+          (setf (plist-get session :refresh-state) "[-]")
+          (hitl-plan-skip "skipped"))
+      (setf (plist-get session :refresh-state) "[...]")
+      (let ((advice
+             (lambda (original archive file &rest args)
+               (when (equal file "archive-contents")
+                 (setf (plist-get session :active-archive) (car archive))
+                 (hitl-plan--refresh-ui-safe plan))
+               (unwind-protect
+                   (apply original archive file args)
+                 (setf (plist-get session :active-archive) nil)
+                 (hitl-plan--refresh-ui-safe plan)))))
+        (advice-add 'package--download-one-archive :around advice)
+        (unwind-protect
+            (let ((inhibit-quit t) (quit-flag nil))
+              (package-refresh-contents))
+          (advice-remove 'package--download-one-archive advice)))
+      (setf (plist-get session :refresh-state) "[x]")
+      t)))
+
+(defun arch-elpa--plan-op-package (action)
+  "Execute package ACTION for the current step.
+ACTION is `install', `upgrade', `reinstall', or `remove'."
+  (let* ((plan hitl-plan-current-plan)
+         (step hitl-plan-current-step)
+         (target hitl-plan-current-target)
+         (session (arch-elpa--plan-session plan))
+         (pkg (plist-get target :pkg))
+         (force (or (plist-get target :force) (plist-get session :force)))
+         (eff-act (if (and force (eq action 'upgrade)) 'reinstall action))
+         (package-archives (or (plist-get session :captured-archives) package-archives))
+         (package-archive-priorities (or (plist-get session :captured-priorities)
+                                         (and (boundp 'package-archive-priorities)
+                                              package-archive-priorities))))
+    (when (and (not (eq eff-act 'remove))
+               (not (bound-and-true-p package-archive-contents)))
+      (package-initialize))
+    (if (eq eff-act 'remove)
+        (let ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist)))))
+          (if (null desc)
+              (hitl-plan-skip "not installed")
+            (package-delete desc)
+            (let ((res (list :status :removed :pkg pkg)))
+              (arch-elpa--plan-record-result session res)
+              t)))
+      (let* ((ver (arch-elpa--installed-version pkg))
+             (ts (arch-elpa--package-previous-timestamps pkg ver))
+             (raw-res (arch-elpa--process-package pkg eff-act nil))
+             (res (append raw-res ts))
+             (status (plist-get res :status))
+             (utd (memq status '(:up-to-date :already-installed))))
+        (arch-elpa--plan-record-result session res)
+        (when-let* ((to-ver (or (plist-get res :to) (arch-elpa--installed-version pkg))))
+          (setf (hitl-plan-step-target step)
+                (plist-put (copy-sequence target) :to to-ver)))
+        (cond
+         ((eq status :failed)
+          (error "%s" (or (plist-get res :error) "Package operation failed")))
+         (utd
+          (hitl-plan-skip "current"))
+         (t t))))))
+
+(defun arch-elpa--plan-op-repo-install ()
+  "Execute `repo-install' for current `hitl-plan' step (sprite-async or sync)."
+  (let* ((plan hitl-plan-current-plan)
+         (step hitl-plan-current-step)
+         (step-id (hitl-plan-step-id step))
+         (target hitl-plan-current-target)
+         (session (arch-elpa--plan-session plan))
+         (pkg (plist-get target :pkg))
+         (stream (or (plist-get session :stream) 'snapshot))
+         (force (or (plist-get target :force) (plist-get session :force)))
+         (sync (plist-get session :sync))
+         (sprite-async-p (and (not sync)
+                              (fboundp 'elpaish-async-build-package-in-sprite))))
+    (if (and (not force) (arch-elpa--package-up-to-date-p pkg 'repo-install stream))
+        (progn
+          (arch-elpa--plan-record-result session (list :status :up-to-date :pkg pkg))
+          (hitl-plan-skip "current"))
+      (if (not sprite-async-p)
+          (let* ((res (arch-elpa--process-repository-package pkg stream))
+                 (status (plist-get res :status)))
+            (arch-elpa--plan-record-result session res)
+            (when-let* ((to-ver (or (plist-get res :to) (arch-elpa--installed-version pkg))))
+              (setf (hitl-plan-step-target step)
+                    (plist-put (copy-sequence target) :to to-ver)))
+            (if (eq status :failed)
+                (error "%s" (or (plist-get res :error) "Repository build failed"))
+              t))
+        (let ((rem (seq-count (lambda (s) (eq (hitl-plan-step-status s) 'pending))
+                              (hitl-plan-steps plan))))
+          (arch-elpa--plan-ensure-targets plan session rem))
+        (arch-elpa--ensure-recipes-loaded)
+        (let* ((recipe (arch-elpa--resolve-recipe pkg))
+               (active-builds (plist-get session :active-builds))
+               (leased (plist-get session :leased-targets))
+               (idle (plist-get session :idle-targets))
+               (sprite-target (when leased (prog1 (car idle)
+                                             (setf (plist-get session :idle-targets) (cdr idle)))))
+               (release-target
+                (lambda ()
+                  (when (and sprite-target
+                             (member sprite-target (plist-get session :leased-targets))
+                             (not (member sprite-target (plist-get session :idle-targets))))
+                    (setf (plist-get session :idle-targets)
+                          (cons sprite-target (plist-get session :idle-targets))))))
+               (sprite-times (plist-get session :sprite-times)))
+          (if (null recipe)
+              (progn
+                (funcall release-target)
+                (let ((res (list :status :failed :pkg pkg :error "No recipe found in repository")))
+                  (arch-elpa--plan-record-result session res)
+                  (error "No recipe found in repository")))
+            (let* ((clean-hash (arch-elpa--repo-clean-hash recipe))
+                   (dispatch-t0 (float-time))
+                   (fut (condition-case dispatch-err
+                            (apply #'elpaish-async-build-package-in-sprite
+                                   (or recipe pkg)
+                                   :stream stream
+                                   (when sprite-target (list :sprite sprite-target)))
+                          (error
+                           (list :status :failed :pkg pkg
+                                 :error (error-message-string dispatch-err))))))
+              (if (and (fboundp 'sprite-future-p) (sprite-future-p fut)
+                       (fboundp 'sprite-future-then))
+                  (let ((complete-build
+                         (lambda (sprite-hint handler)
+                           (when-let* ((info (map-elt active-builds step-id)))
+                             (let* ((cb-t0 (float-time))
+                                    (dur (max 0.0 (- cb-t0 (or (plist-get info :start-time) cb-t0))))
+                                    (skey (or sprite-target sprite-hint "sprite")))
+                               (map-delete active-builds step-id)
+                               (setf (map-elt sprite-times skey)
+                                     (+ (or (map-elt sprite-times skey) 0.0) dur))
+                               (funcall release-target)
+                               (let* ((res (funcall handler))
+                                      (st (plist-get res :status))
+                                      (utd (memq st '(:up-to-date :already-installed)))
+                                      (step-status (cond ((eq st :failed) 'failed)
+                                                         (utd 'skipped)
+                                                         (t 'done)))
+                                      (msg (cond ((eq st :failed) (plist-get res :error))
+                                                 (utd "current")
+                                                 (t (format "sprite: %s" skey)))))
+                                 (arch-elpa--plan-record-result session res)
+                                 (when-let* ((to-ver (or (plist-get res :to)
+                                                         (arch-elpa--installed-version pkg))))
+                                   (setf (hitl-plan-step-target step)
+                                         (plist-put (copy-sequence target) :to to-ver)))
+                                 (hitl-plan-complete-step
+                                  plan step-id step-status msg
+                                  (list :sprite skey :sprite-time dur))))))))
+                    (setf (map-elt active-builds step-id)
+                          (list :future fut :target sprite-target :start-time dispatch-t0))
+                    (sprite-future-then
+                     fut
+                     (lambda (build-res)
+                       (funcall complete-build
+                                (plist-get build-res :sprite)
+                                (lambda ()
+                                  (condition-case install-err
+                                      (if (eq (plist-get build-res :status) :ok)
+                                          (let* ((artifact (plist-get build-res :artifact))
+                                                 (prev-desc (and (boundp 'package-alist)
+                                                                 (cadr (assq pkg package-alist))))
+                                                 (prev-ver (and prev-desc
+                                                                (package-version-join
+                                                                 (package-desc-version prev-desc)))))
+                                            (unwind-protect
+                                                (arch-elpa--install-built-artifact
+                                                 pkg artifact recipe prev-ver clean-hash
+                                                 (or stream 'snapshot) t)
+                                              (when (and artifact (file-exists-p artifact))
+                                                (let ((parent-dir (file-name-directory artifact)))
+                                                  (if (and parent-dir (file-directory-p parent-dir)
+                                                           (string-match-p "elpaish-sprite-build-" parent-dir))
+                                                      (delete-directory parent-dir t)
+                                                    (delete-file artifact))))))
+                                        (list :status :failed :pkg pkg
+                                              :error (or (plist-get build-res :error)
+                                                         "Build failed in sprite worker")))
+                                    (error
+                                     (list :status :failed :pkg pkg
+                                           :error (error-message-string install-err)))))))
+                     (lambda (reject-val)
+                       (funcall complete-build
+                                nil
+                                (lambda ()
+                                  (list :status :failed :pkg pkg
+                                        :error (arch-elpa--rejection-message reject-val))))))
+                    (hitl-plan-async (format "building in %s" (or sprite-target "sprite"))))
+                (funcall release-target)
+                (arch-elpa--plan-record-result session fut)
+                (if (eq (plist-get fut :status) :failed)
+                    (error "%s" (or (plist-get fut :error) "Build failed"))
+                  t)))))))))
+
+(defun arch-elpa--plan-op-quickstart ()
+  "Execute `:order-last' quickstart refresh and stale cleanup for current plan."
+  (let* ((plan hitl-plan-current-plan)
+         (session (arch-elpa--plan-session plan))
+         (results (nreverse (copy-sequence (plist-get session :results))))
+         (action (or (plist-get session :action) 'upgrade))
+         (changed (seq-some (lambda (res)
+                              (memq (plist-get res :status)
+                                    '(:installed :upgraded :removed)))
+                            results))
+         (quickstart-enabled
+          (memq #'arch-elpa--on-bootstrap-finished
+                arch-elpa-bootstrap-finished-functions))
+         (arch-elpa-bootstrap-finished-functions
+          (remove #'arch-elpa--on-bootstrap-finished
+                  arch-elpa-bootstrap-finished-functions))
+         (callback (plist-get session :callback)))
+    (when (and changed quickstart-enabled)
+      (arch-elpa-flush-package-quickstart t))
+    (when changed
+      (condition-case nil
+          (arch-elpa-clean-stale-packages t)
+        (error nil)))
+    (let ((stats (hitl-plan-async-stats plan)))
+      (when (eq arch-elpa--active-plan plan)
+        (setq arch-elpa--active-plan nil
+              arch-elpa--active-cancel-handle nil))
+      (arch-elpa--report-summary results action stats)
+      (run-hook-with-args 'arch-elpa-bootstrap-finished-functions results action)
+      (when callback
+        (funcall callback results)))
+    (if changed t (hitl-plan-skip "no changes"))))
+
+(defun arch-elpa--plan-cancel-step (plan step)
+  "Cancel in-flight sprite build for STEP of `arch-elpa' PLAN."
+  (when-let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
+              (active-builds (plist-get session :active-builds))
+              (step-id (hitl-plan-step-id step))
+              (info (map-elt active-builds step-id)))
+    (map-delete active-builds step-id)
+    (when-let* ((fut (plist-get info :future))
+                ((fboundp 'sprite-future-cancel)))
+      (sprite-future-cancel fut :user-cancel))
+    (when-let* ((tgt (plist-get info :target))
+                ((member tgt (plist-get session :leased-targets)))
+                ((not (member tgt (plist-get session :idle-targets)))))
+      (setf (plist-get session :idle-targets)
+            (cons tgt (plist-get session :idle-targets))))))
+
+(defun arch-elpa--plan-recover-step (plan step)
+  "Mark failed STEP of `arch-elpa' PLAN for forced reinstall and reset it."
+  (let ((target (hitl-plan-step-target step)))
+    (when (plist-get target :pkg)
+      (setf (hitl-plan-step-target step)
+            (plist-put (copy-sequence target) :force t)))
+    (setf (hitl-plan-step-status step) 'pending
+          (hitl-plan-step-message step) nil)
+    (hitl-plan-save plan)
+    (hitl-plan-ui-refresh-plan plan)))
+
+(hitl-plan-register-domain 'arch-elpa
+  :label "Arch ELPA Packages"
+  :async-p t
+  :yield-delay arch-elpa-yield-delay
+  :concurrency 1
+  :resolve-target #'identity
+  :format-target #'arch-elpa--plan-format-target
+  :visit-target #'arch-elpa--plan-visit-target
+  :format-summary #'arch-elpa--plan-format-summary
+  :cancel-step #'arch-elpa--plan-cancel-step
+  :recover-step #'arch-elpa--plan-recover-step)
+
+(hitl-plan-register-op 'arch-elpa 'refresh-archives
+  :key ?g
+  :label "refresh package archives"
+  :describe (lambda () "refresh-archives")
+  :apply #'arch-elpa--plan-op-refresh)
+
+(hitl-plan-register-op 'arch-elpa 'install
+  :key ?i
+  :label "install ELPA package"
+  :describe (lambda () "install")
+  :apply (lambda () (arch-elpa--plan-op-package 'install)))
+
+(hitl-plan-register-op 'arch-elpa 'upgrade
+  :key ?u
+  :label "upgrade ELPA package"
+  :describe (lambda () "upgrade")
+  :apply (lambda () (arch-elpa--plan-op-package 'upgrade)))
+
+(hitl-plan-register-op 'arch-elpa 'reinstall
+  :key ?R
+  :label "reinstall ELPA package"
+  :describe (lambda () "reinstall")
+  :apply (lambda () (arch-elpa--plan-op-package 'reinstall)))
+
+(hitl-plan-register-op 'arch-elpa 'remove
+  :key ?r
+  :label "remove ELPA package"
+  :describe (lambda () "remove")
+  :apply (lambda () (arch-elpa--plan-op-package 'remove)))
+
+(hitl-plan-register-op 'arch-elpa 'repo-install
+  :key ?l
+  :label "build and install local ELPAish recipe"
+  :describe (lambda () "repo-install")
+  :apply #'arch-elpa--plan-op-repo-install)
+
+(hitl-plan-register-op 'arch-elpa 'quickstart-refresh
+  :key ?q
+  :label "refresh quickstart and clean stale packages"
+  :order-last t
+  :describe (lambda () "quickstart-refresh")
+  :apply #'arch-elpa--plan-op-quickstart)
+
 (cl-defun arch-elpa--upgrade-run (pkgs refresh sync delay callback &optional action
                                        &key stream confirm paused cleanup workers force)
-  "Run interactive upgrade/install of PKGS in `*Arch ELPA Progress*'.
+  "Run interactive upgrade/install of PKGS in a `hitl-plan-mode' buffer.
 REFRESH controls archive refresh, SYNC runs synchronously, DELAY sets
 step yield delay, CALLBACK receives result plists, and ACTION is
-`upgrade', `install', `reinstall', or `repo-install'.  STREAM, CONFIRM,
-PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
+`upgrade', `install', `reinstall', `remove', or `repo-install'.  STREAM,
+CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
   (ignore cleanup)
-  (let* ((buffer (get-buffer-create arch-elpa--progress-buffer-name))
-         (act (or action 'upgrade))
+  (let* ((act (or action 'upgrade))
          (cur-delay (or delay arch-elpa-yield-delay))
          (cur-confirm (if confirm t arch-elpa-confirm-intermediate))
-         (cur-paused paused)
-         (cur-workers (arch-elpa--resolve-local-workers workers))
-         (cleanup-state "[ ]")
-         (entries (seq-map (lambda (pkg)
-                             (let* ((ver (arch-elpa--installed-version pkg))
-                                    (ts (arch-elpa--package-previous-timestamps pkg ver)))
-                               (list pkg "[ ]" ver nil
-                                     (append (list :work-item t :up-to-date nil) ts))))
-                           pkgs))
-         (remaining (copy-sequence pkgs))
-         (refresh-state (if refresh "[ ]" "[-]"))
-         (quickstart-state "[ ]")
-         (global-state (if cur-paused "Paused" "Working"))
-         (stage 'refresh)
-         (results nil)
-         (retry-overrides nil)
-         (timer nil)
-         (heartbeat nil)
-         (step nil)
-         (cancel-fn nil)
-         (active-builds (make-hash-table :test #'equal))
-         (leased-targets nil)
-         (idle-targets nil)
-         (targets-requested-count 0)
-         (targets-initialized nil)
-         (start-time (float-time))
-         (end-time nil)
-         (main-time 0.0)
-         (main-work-start nil)
-         (active-wall-time 0.0)
-         (active-span-start nil)
-         (sprite-times (make-hash-table :test #'equal))
-         (confirm-wait-time 0.0)
-         (begin-main-work
-          (lambda (&optional ts)
-            (let ((now (or ts (float-time))))
-              (unless main-work-start (setq main-work-start now))
-              (unless active-span-start (setq active-span-start now))
-              now)))
-         (end-main-work
-          (lambda (&optional ts)
-            (let ((now (or ts (float-time))))
-              (when main-work-start
-                (setq main-time (+ main-time (max 0.0 (- now main-work-start)))
-                      main-work-start nil))
-              (when (and active-span-start (zerop (map-length active-builds)))
-                (setq active-wall-time (+ active-wall-time
-                                          (max 0.0 (- now active-span-start)))
-                      active-span-start nil))
-              now)))
-         (record-sprite-time
-          (lambda (target elapsed)
-            (let ((key (or target "sprite")))
-              (setf (map-elt sprite-times key)
-                    (+ (or (map-elt sprite-times key) 0.0) (max 0.0 elapsed))))))
-         (captured-archives (copy-alist package-archives))
-         (captured-priorities (and (boundp 'package-archive-priorities)
-                                   (copy-alist package-archive-priorities)))
-         (initial-archives (arch-elpa--capture-archive-times))
-         (compute-stats
-          (lambda ()
-            (let* ((now (or end-time (float-time)))
-                   (wall (max 0.0 (- now start-time)))
-                   (live-main (+ main-time
-                                 (if main-work-start (max 0.0 (- now main-work-start)) 0.0)))
-                   (live-sprite-alist
-                    (let ((tbl (copy-hash-table sprite-times)))
-                      (map-do (lambda (_pkg info)
-                                (let* ((key (or (plist-get info :target) "sprite"))
-                                       (t0 (plist-get info :start-time))
-                                       (dt (if t0 (max 0.0 (- now t0)) 0.0)))
-                                  (setf (map-elt tbl key) (+ (or (map-elt tbl key) 0.0) dt))))
-                              active-builds)
-                      (thread-last (map-keys tbl)
-                        (seq-sort #'string<)
-                        (seq-map (lambda (k) (cons k (map-elt tbl k)))))))
-                   (live-sprite-total (seq-reduce (lambda (acc entry) (+ acc (cdr entry)))
-                                                  live-sprite-alist 0.0))
-                   (live-actual (+ live-main live-sprite-total))
-                   (live-active-wall (+ active-wall-time
-                                        (if active-span-start
-                                            (max 0.0 (- now active-span-start))
-                                          0.0)))
-                   (wait (max confirm-wait-time (- wall live-active-wall)))
-                   (active-wall (max 0.0 (- wall wait)))
-                   (active-count (map-length active-builds)))
-              (when (buffer-live-p buffer)
-                (with-current-buffer buffer
-                  (setf (plist-get arch-elpa--progress-context :wall-time) wall
-                        (plist-get arch-elpa--progress-context :active-wall-time) active-wall
-                        (plist-get arch-elpa--progress-context :actual-time) live-actual
-                        (plist-get arch-elpa--progress-context :wait-time) wait
-                        (plist-get arch-elpa--progress-context :main-time) live-main
-                        (plist-get arch-elpa--progress-context :sprite-time) live-sprite-total
-                        (plist-get arch-elpa--progress-context :sprite-times) live-sprite-alist
-                        (plist-get arch-elpa--progress-context :delay) cur-delay
-                        (plist-get arch-elpa--progress-context :confirm) cur-confirm
-                        (plist-get arch-elpa--progress-context :paused) cur-paused
-                        (plist-get arch-elpa--progress-context :workers) cur-workers)))
-              (list :wall-time wall :active-wall-time active-wall
-                    :actual-time live-actual :wait-time wait
-                    :main-time live-main :sprite-time live-sprite-total
-                    :sprite-times live-sprite-alist :delay cur-delay
-                    :confirm cur-confirm :paused cur-paused :cleanup t
-                    :workers cur-workers :active-workers active-count))))
-         (render (lambda (&optional cur-pkg)
-                   (arch-elpa--render-progress
-                    buffer entries refresh-state quickstart-state
-                    global-state cur-pkg act (funcall compute-stats) cleanup-state)))
-         (effective-worker-limit
-          (lambda ()
-            (cond
-             (cur-confirm 1)
-             ((and targets-initialized (null leased-targets)) 1)
-             (leased-targets (min cur-workers (length leased-targets)))
-             (t cur-workers))))
-         (compiling-state-label
-          (lambda ()
-            (let ((n (map-length active-builds)))
-              (if (> n 1)
-                  (format "Compiling in sprites (%d active)" n)
-                "Compiling in sprite"))))
-         (schedule-step
-          (lambda (&optional delay-override)
-            (unless (or sync (eq stage 'done) cur-paused timer)
-              (setq timer (run-at-time (or delay-override cur-delay arch-elpa-yield-delay)
-                                       nil step)))))
-         (ensure-targets
-          (lambda ()
-            (when (and (not sync)
-                       (eq act 'repo-install)
-                       (not cur-confirm)
-                       (> cur-workers 1)
-                       (fboundp 'elpaish-async-acquire-sprite-targets))
-              (let ((needed (min cur-workers (+ (length remaining) (map-length active-builds)))))
-                (when (and (> needed 1) (> needed targets-requested-count))
-                  (setq targets-requested-count needed
-                        targets-initialized t)
-                  (let ((acquired (condition-case nil
-                                      (elpaish-async-acquire-sprite-targets needed)
-                                    (error nil))))
-                    (dolist (tgt acquired)
-                      (unless (member tgt leased-targets)
-                        (setq leased-targets (append leased-targets (list tgt)))
-                        (unless (seq-some (lambda (info) (equal tgt (plist-get info :target)))
-                                          (map-values active-builds))
-                          (setq idle-targets (append idle-targets (list tgt)))))))))))))
-    (with-current-buffer buffer
-      (arch-elpa-progress-mode)
-      (setq-local arch-elpa--progress-context
-                  (list :pkgs pkgs :refresh refresh :sync sync :delay cur-delay
-                        :callback callback :action act :stream stream
-                        :confirm cur-confirm :paused cur-paused :cleanup t
-                        :workers cur-workers :force force :initial-archives initial-archives
-                        :start-time start-time :wall-time 0.0 :active-wall-time 0.0
-                        :actual-time 0.0 :wait-time 0.0 :main-time 0.0
-                        :sprite-time 0.0 :sprite-times nil :running t
-                        :global-state global-state))
-      (add-hook 'kill-buffer-query-functions #'arch-elpa--progress-query-kill nil t))
-    (funcall render)
-    (arch-elpa--display-progress-buffer buffer)
-    (setq step
-          (lambda ()
-            (setq timer nil)
-            (let ((package-archives captured-archives)
-                  (package-archive-priorities captured-priorities)
-                  (is-async-item nil))
-              (condition-case err
-                  (pcase stage
-                    ('refresh
-                     (setq global-state "Working"
-                           refresh-state (if refresh "[...]" "[-]"))
-                     (funcall render)
-                     (funcall begin-main-work)
-                     (unless (or (eq act 'repo-install)
-                                 (bound-and-true-p package-archive-contents))
-                       (package-initialize))
-                     (when refresh
-                       (let ((advice
-                              (lambda (original archive file &rest args)
-                                (when (equal file "archive-contents")
-                                  (with-current-buffer buffer
-                                    (setf (plist-get arch-elpa--progress-context :active-archive)
-                                          (car archive)))
-                                  (funcall render))
-                                (unwind-protect
-                                    (apply original archive file args)
-                                  (with-current-buffer buffer
-                                    (setf (plist-get arch-elpa--progress-context :active-archive) nil))
-                                  (funcall render)))))
-                         (advice-add 'package--download-one-archive :around advice)
-                         (unwind-protect (let ((inhibit-quit t) (quit-flag nil))
-                                           (package-refresh-contents))
-                           (advice-remove 'package--download-one-archive advice))))
-                     (dolist (entry entries)
-                       (let* ((pkg (car entry))
-                              (ver (arch-elpa--installed-version pkg))
-                              (ts (arch-elpa--package-previous-timestamps pkg ver))
-                              (arch-ver (arch-elpa--archive-version pkg))
-                              (utd (and (not force)
-                                        (arch-elpa--package-up-to-date-p pkg act stream)))
-                              (meta (append (list :up-to-date (and utd t)
-                                                  :work-item (not utd)
-                                                  :target-version arch-ver)
-                                            ts)))
-                         (setf (nth 2 entry) ver
-                               (nth 4 entry) meta)
-                         (when utd
-                           (let ((st (if (eq act 'install) :already-installed :up-to-date)))
-                             (setf (nth 1 entry) "[x]"
-                                   (nth 3 entry) "current")
-                             (push (append (list :status st :pkg pkg) ts) results)))))
-                     (setq entries (arch-elpa--reorder-entries entries))
-                     (setq remaining
-                           (thread-last entries
-                             (seq-filter (lambda (e) (plist-get (nth 4 e) :work-item)))
-                             (seq-map #'car)))
-                     (funcall end-main-work)
-                     (setq refresh-state (if refresh "[x]" "[-]")
-                           stage 'packages
-                           global-state (if cur-delay "Yielding" "Working")))
-                    ('packages
-                     (let ((sprite-async-p (and (not sync)
-                                                (eq act 'repo-install)
-                                                (fboundp 'elpaish-async-build-package-in-sprite))))
-                       (when sprite-async-p
-                         (funcall begin-main-work)
-                         (funcall ensure-targets))
-                       (if sprite-async-p
-                           (let ((limit (funcall effective-worker-limit))
-                                 (active-count (map-length active-builds)))
-                             (cond
-                              ((and remaining
-                                    (< active-count limit)
-                                    (or (null leased-targets) (consp idle-targets)))
-                               (let* ((next-pkg (car remaining))
-                                      (proceed t))
-                                 (when cur-confirm
-                                   (funcall end-main-work)
-                                   (setq global-state "Waiting for confirmation")
-                                   (funcall render next-pkg)
-                                   (let ((wait-t0 (float-time)))
-                                     (setq proceed
-                                           (y-or-n-p
-                                            (format "Proceed with repository installation of %s (%d remaining)? "
-                                                    next-pkg (length remaining))))
-                                     (setq confirm-wait-time (+ confirm-wait-time (- (float-time) wait-t0))))
-                                   (when proceed (funcall begin-main-work)))
-                                 (if (not proceed)
-                                     (progn
-                                       (funcall end-main-work)
-                                       (setq cur-paused t
-                                             global-state "Paused")
-                                       (message "[arch-elpa] Paused before %s." next-pkg))
-                                   (funcall begin-main-work)
-                                   (let* ((pkg (pop remaining))
-                                          (entry (assq pkg entries))
-                                          (pkg-sym (if (symbolp pkg) pkg (intern (format "%s" pkg))))
-                                          (t0 (float-time))
-                                          (target (when leased-targets (pop idle-targets)))
-                                          (finish-item
-                                           (lambda (raw-res &optional schedule-next sprite-target sprite-dur)
-                                             (let* ((now (float-time))
-                                                    (pkg-dur (- now t0))
-                                                    (meta (nth 4 entry))
-                                                    (status (plist-get raw-res :status))
-                                                    (utd-status (memq status '(:up-to-date :already-installed)))
-                                                    (version (or (plist-get raw-res :to)
-                                                                 (arch-elpa--installed-version pkg)))
-                                                    (res (append raw-res
-                                                                 (list :duration pkg-dur
-                                                                       :prev-version (plist-get meta :prev-version)
-                                                                       :prev-generated (plist-get meta :prev-generated)
-                                                                       :prev-local-update (plist-get meta :prev-local-update))
-                                                                 (when sprite-target
-                                                                   (list :sprite sprite-target
-                                                                         :sprite-time sprite-dur)))))
-                                               (push res results)
-                                               (setf (plist-get meta :duration) pkg-dur)
-                                               (when sprite-target
-                                                 (setf (plist-get meta :sprite-target) sprite-target
-                                                       (plist-get meta :sprite-time) sprite-dur))
-                                               (when utd-status
-                                                 (setf (plist-get meta :up-to-date) t
-                                                       (plist-get meta :work-item) nil))
-                                               (setf (nth 1 entry) (if (eq status :failed) "[!]" "[x]")
-                                                     (nth 2 entry) version
-                                                     (nth 3 entry) (if (eq status :failed)
-                                                                       (plist-get res :error)
-                                                                     (if utd-status
-                                                                         "current"
-                                                                       (substring (symbol-name status) 1)))
-                                                     (nth 4 entry) meta)
-                                               (when utd-status
-                                                 (setq entries (arch-elpa--reorder-entries entries)))
-                                               (setq global-state
-                                                     (cond
-                                                      (cur-paused "Paused")
-                                                      ((> (map-length active-builds) 0)
-                                                       (funcall compiling-state-label))
-                                                      ((and remaining cur-delay) "Yielding")
-                                                      (t "Working")))
-                                               (funcall render pkg)
-                                               (funcall end-main-work)
-                                               (when (and schedule-next (not (eq stage 'done)) (not cur-paused))
-                                                 (when (or remaining (zerop (map-length active-builds)))
-                                                   (funcall schedule-step)))))))
-                                     (setf (nth 1 entry) "[...]")
-                                     (when target (setf (nth 3 entry) (format "building in %s" target)))
-                                     (arch-elpa--ensure-recipes-loaded)
-                                     (let* ((release-target
-                                             (lambda ()
-                                               (when (and target (member target leased-targets)
-                                                          (not (member target idle-targets)))
-                                                 (push target idle-targets))))
-                                            (complete-sprite-build
-                                             (lambda (sprite-hint handler)
-                                               (when-let* ((build-info (map-elt active-builds pkg)))
-                                                 (let* ((cb-t0 (float-time))
-                                                        (sprite-dur (max 0.0 (- cb-t0 (or (plist-get build-info :start-time) cb-t0))))
-                                                        (sprite-key (or target sprite-hint "sprite")))
-                                                   (map-delete active-builds pkg)
-                                                   (funcall record-sprite-time sprite-key sprite-dur)
-                                                   (funcall release-target)
-                                                   (unless (eq stage 'done)
-                                                     (funcall begin-main-work cb-t0)
-                                                     (funcall finish-item (funcall handler) t sprite-key sprite-dur))))))
-                                            (recipe (arch-elpa--resolve-recipe pkg)))
-                                       (if (null recipe)
-                                           (progn
-                                             (funcall release-target)
-                                             (funcall finish-item
-                                                      (list :status :failed :pkg pkg
-                                                            :error "No recipe found in repository")))
-                                         (let* ((clean-hash (arch-elpa--repo-clean-hash recipe))
-                                                (dispatch-t0 (float-time))
-                                                (fut (condition-case dispatch-err
-                                                         (apply #'elpaish-async-build-package-in-sprite
-                                                                (or recipe pkg)
-                                                                :stream stream
-                                                                (when target (list :sprite target)))
-                                                       (error
-                                                        (list :status :failed :pkg pkg
-                                                              :error (error-message-string dispatch-err))))))
-                                           (if (and (fboundp 'sprite-future-p) (sprite-future-p fut)
-                                                    (fboundp 'sprite-future-then))
-                                               (progn
-                                                 (setq is-async-item t)
-                                                 (setf (map-elt active-builds pkg)
-                                                       (list :future fut :target target
-                                                             :start-time dispatch-t0 :entry entry))
-                                                 (setq global-state (funcall compiling-state-label))
-                                                 (funcall render pkg)
-                                                 (funcall end-main-work)
-                                                 (sprite-future-then
-                                                  fut
-                                                  (lambda (build-res)
-                                                    (funcall complete-sprite-build
-                                                             (plist-get build-res :sprite)
-                                                             (lambda ()
-                                                               (condition-case install-err
-                                                                   (if (eq (plist-get build-res :status) :ok)
-                                                                       (progn
-                                                                         (setq global-state "Installing in host")
-                                                                         (funcall render pkg)
-                                                                         (let* ((artifact (plist-get build-res :artifact))
-                                                                                (prev-desc (and (boundp 'package-alist)
-                                                                                                (cadr (assq pkg-sym package-alist))))
-                                                                                (prev-ver (and prev-desc
-                                                                                               (package-version-join
-                                                                                                (package-desc-version prev-desc)))))
-                                                                           (unwind-protect
-                                                                               (arch-elpa--install-built-artifact
-                                                                                pkg artifact recipe prev-ver clean-hash
-                                                                                (or stream 'snapshot) t)
-                                                                             (when (and artifact (file-exists-p artifact))
-                                                                               (let ((parent-dir (file-name-directory artifact)))
-                                                                                 (if (and parent-dir (file-directory-p parent-dir)
-                                                                                          (string-match-p "elpaish-sprite-build-" parent-dir))
-                                                                                     (delete-directory parent-dir t)
-                                                                                   (delete-file artifact)))))))
-                                                                     (list :status :failed :pkg pkg
-                                                                           :error (or (plist-get build-res :error)
-                                                                                      "Build failed in sprite worker")
-                                                                           :stage (plist-get build-res :stage)))
-                                                                 (error
-                                                                  (list :status :failed :pkg pkg
-                                                                        :error (error-message-string install-err)))))))
-                                                  (lambda (reject-val)
-                                                    (funcall complete-sprite-build
-                                                             nil
-                                                             (lambda ()
-                                                               (list :status :failed :pkg pkg
-                                                                     :error (arch-elpa--rejection-message reject-val)
-                                                                     :stage :sprite-dispatch)))))
-                                                 (when (and remaining
-                                                            (not cur-paused)
-                                                            (not (eq stage 'done))
-                                                            (< (map-length active-builds)
-                                                               (funcall effective-worker-limit))
-                                                            (or (null leased-targets) (consp idle-targets)))
-                                                   (funcall schedule-step)))
-                                             (funcall release-target)
-                                             (funcall finish-item fut)))))))))
-                              ((and (null remaining) (zerop (map-length active-builds)))
-                               (funcall end-main-work)
-                               (setq stage 'quickstart
-                                     global-state "Working"))
-                              (t
-                               (funcall end-main-work)
-                               (setq is-async-item t
-                                     global-state (if cur-paused "Paused" (funcall compiling-state-label))))))
-                         (if remaining
-                             (let* ((next-pkg (car remaining))
-                                    (proceed t))
-                               (when cur-confirm
-                                 (setq global-state "Waiting for confirmation")
-                                 (funcall render next-pkg)
-                                 (let ((wait-t0 (float-time)))
-                                   (setq proceed
-                                         (y-or-n-p
-                                          (format "Proceed with %s of %s (%d remaining)? "
-                                                  (pcase act
-                                                    ('install "installation")
-                                                    ('repo-install "repository installation")
-                                                    ('reinstall "reinstallation")
-                                                    (_ "upgrade"))
-                                                  next-pkg (length remaining))))
-                                   (setq confirm-wait-time (+ confirm-wait-time (- (float-time) wait-t0)))))
-                               (if (not proceed)
-                                   (progn
-                                     (setq cur-paused t
-                                           global-state "Paused")
-                                     (message "[arch-elpa] Paused before %s." next-pkg))
-                                 (let* ((pkg (pop remaining))
-                                        (entry (assq pkg entries))
-                                        (t0 (funcall begin-main-work)))
-                                   (setq global-state "Working")
-                                   (setf (nth 1 entry) "[...]")
-                                   (funcall render pkg)
-                                   (let* ((raw-res
-                                           (let ((inhibit-quit t) (quit-flag nil))
-                                             (if (eq act 'repo-install)
-                                                 (arch-elpa--process-repository-package pkg stream)
-                                               (let ((eff-act (if (memq pkg retry-overrides)
-                                                                  (progn
-                                                                    (setq retry-overrides (delq pkg retry-overrides))
-                                                                    'reinstall)
-                                                                act)))
-                                                 (arch-elpa--process-package pkg eff-act nil)))))
-                                          (now (float-time))
-                                          (pkg-dur (- now t0))
-                                          (meta (nth 4 entry))
-                                          (status (plist-get raw-res :status))
-                                          (utd-status (memq status '(:up-to-date :already-installed)))
-                                          (version (or (plist-get raw-res :to)
-                                                       (arch-elpa--installed-version pkg)))
-                                          (res (append raw-res
-                                                       (list :duration pkg-dur
-                                                             :prev-version (plist-get meta :prev-version)
-                                                             :prev-generated (plist-get meta :prev-generated)
-                                                             :prev-local-update (plist-get meta :prev-local-update)))))
-                                     (funcall end-main-work now)
-                                     (push res results)
-                                     (setf (plist-get meta :duration) pkg-dur)
-                                     (when utd-status
-                                       (setf (plist-get meta :up-to-date) t
-                                             (plist-get meta :work-item) nil))
-                                     (setf (nth 1 entry) (if (eq status :failed) "[!]" "[x]")
-                                           (nth 2 entry) version
-                                           (nth 3 entry) (if (eq status :failed)
-                                                             (plist-get res :error)
-                                                           (if utd-status
-                                                               "current"
-                                                             (substring (symbol-name status) 1)))
-                                           (nth 4 entry) meta)
-                                     (when utd-status
-                                       (setq entries (arch-elpa--reorder-entries entries)))
-                                     (setq global-state (if cur-paused
-                                                            "Paused"
-                                                          (if (and remaining cur-delay)
-                                                              "Yielding"
-                                                            "Working")))
-                                     (funcall render pkg)))))
-                           (setq stage 'quickstart
-                                 global-state "Working")))))
-                    ('quickstart
-                     (setq quickstart-state "[...]"
-                           global-state "Working")
-                     (funcall render)
-                     (funcall begin-main-work)
-                     (let* ((final-results (nreverse results))
-                            (changed (seq-some (lambda (res)
-                                                 (memq (plist-get res :status)
-                                                       '(:installed :upgraded)))
-                                               final-results))
-                            (quickstart-enabled
-                             (memq #'arch-elpa--on-bootstrap-finished
-                                   arch-elpa-bootstrap-finished-functions))
-                            (arch-elpa-bootstrap-finished-functions
-                             (remove #'arch-elpa--on-bootstrap-finished
-                                     arch-elpa-bootstrap-finished-functions)))
-                       (when (and changed quickstart-enabled)
-                         (arch-elpa-flush-package-quickstart t))
-                       (setq cleanup-state
-                             (if changed
-                                 (condition-case clean-err
-                                     (let ((deleted (arch-elpa-clean-stale-packages t)))
-                                       (format "[x] %d legacy package%s cleaned"
-                                               deleted (if (= deleted 1) "" "s")))
-                                   (error (format "[!] %s" (error-message-string clean-err))))
-                               "[x] 0 legacy packages cleaned"))
-                       (funcall end-main-work)
-                       (setq end-time (float-time))
-                       (when (timerp heartbeat)
-                         (cancel-timer heartbeat)
-                         (setq heartbeat nil))
-                       (setq quickstart-state (if (and changed quickstart-enabled) "[x]" "[-]")
-                             results final-results
-                             stage 'done
-                             global-state "Completed"
-                             arch-elpa--active-cancel-handle nil)
-                       (let ((final-stats (funcall compute-stats)))
-                         (with-current-buffer buffer
-                           (setf (plist-get arch-elpa--progress-context :running) nil
-                                 (plist-get arch-elpa--progress-context :end-time) end-time))
-                         (arch-elpa--report-summary results act final-stats)
-                         (run-hook-with-args 'arch-elpa-bootstrap-finished-functions results act)
-                         (when callback (funcall callback results))))))
-                (quit
-                 (funcall end-main-work)
-                 (setq cur-paused t
-                       global-state "Paused")
-                 (message "Operation paused; press c to continue."))
-                (error
-                 (funcall end-main-work)
-                 (when (timerp heartbeat)
-                   (cancel-timer heartbeat)
-                   (setq heartbeat nil))
-                 (setq end-time (float-time))
-                 (pcase stage
-                   ('refresh (setq refresh-state (format "[!] %s" (error-message-string err))))
-                   ('quickstart (setq quickstart-state (format "[!] %s" (error-message-string err)))))
-                 (unless (eq stage 'done)
-                   (setq arch-elpa--active-cancel-handle nil)
-                   (with-current-buffer buffer
-                     (setf (plist-get arch-elpa--progress-context :running) nil)))
-                 (setq stage 'done
-                       global-state "Failed")
-                 (display-warning 'arch-elpa-bootstrap
-                                  (format "%s failed: %s" act (error-message-string err))
-                                  :error)
-                 (funcall render)
-                 (when sync (signal (car err) (cdr err)))))
-              (funcall render)
-              (unless (or (eq stage 'done) cur-paused is-async-item)
-                (funcall schedule-step)))))
-    (setq cancel-fn
-          (lambda (&optional _)
-            (when (timerp timer)
-              (cancel-timer timer)
-              (setq timer nil))
-            (when (timerp heartbeat)
-              (cancel-timer heartbeat)
-              (setq heartbeat nil))
-            (let ((in-flight (map-values active-builds))
-                  (cancel-now (float-time)))
-              (setq end-time cancel-now)
-              (dolist (info in-flight)
-                (when-let* ((t0 (plist-get info :start-time)))
-                  (funcall record-sprite-time
-                           (or (plist-get info :target) "sprite")
-                           (max 0.0 (- cancel-now t0)))))
-              (clrhash active-builds)
-              (funcall end-main-work cancel-now)
-              (setq idle-targets (copy-sequence leased-targets)
-                    remaining nil
-                    stage 'done
-                    cur-paused nil
-                    global-state "Canceled"
-                    arch-elpa--active-cancel-handle nil)
-              (dolist (info in-flight)
-                (let ((fut (plist-get info :future)))
-                  (when (and fut (fboundp 'sprite-future-cancel))
-                    (sprite-future-cancel fut :user-cancel)))))
-            (with-current-buffer buffer
-              (setf (plist-get arch-elpa--progress-context :running) nil
-                    (plist-get arch-elpa--progress-context :end-time) end-time))
-            (funcall render)
-            (message "[arch-elpa] Package operation canceled.")))
-    (let ((start-heartbeat
-           (lambda ()
-             (unless (or sync noninteractive (timerp heartbeat))
-               (setq heartbeat
-                     (run-at-time
-                      1 1
-                      (lambda ()
-                        (if (and (buffer-live-p buffer)
-                                 (buffer-local-value 'arch-elpa--progress-context buffer)
-                                 (plist-get (buffer-local-value 'arch-elpa--progress-context buffer) :running))
-                            (funcall render)
-                          (when (timerp heartbeat)
-                            (cancel-timer heartbeat)
-                            (setq heartbeat nil))))))))))
-      (with-current-buffer buffer
-        (setq-local arch-elpa--progress-step-fn step)
-        (setq-local arch-elpa--progress-control-fn
-                    (lambda (cmd &optional arg)
-                      (pcase cmd
-                        (:pause
-                         (when (timerp timer) (cancel-timer timer) (setq timer nil))
-                         (setq cur-paused t
-                               global-state "Paused")
-                         (funcall render))
-                        (:resume
-                         (when (timerp timer) (cancel-timer timer) (setq timer nil))
-                         (setq cur-paused nil)
-                         (if (and (> (map-length active-builds) 0)
-                                  (or (null remaining)
-                                      (>= (map-length active-builds)
-                                          (funcall effective-worker-limit))))
-                             (progn
-                               (setq global-state (funcall compiling-state-label))
-                               (funcall render))
-                           (setq global-state "Working")
-                           (funcall step)))
-                        (:set-delay
-                         (setq cur-delay (max 0.0 (float arg)))
-                         (when (and timer (not cur-paused) (not (eq stage 'done)))
-                           (cancel-timer timer)
-                           (setq timer nil)
-                           (funcall schedule-step cur-delay))
-                         (funcall render))
-                        (:set-confirm
-                         (setq cur-confirm (and arg t))
-                         (funcall render))
-                        (:set-workers
-                         (setq cur-workers (max 1 (truncate arg)))
-                         (when (buffer-live-p buffer)
-                           (with-current-buffer buffer
-                             (setf (plist-get arch-elpa--progress-context :workers) cur-workers)))
-                         (when (and (not (eq stage 'done))
-                                    (not cur-paused)
-                                    remaining
-                                    (< (map-length active-builds) cur-workers))
-                           (funcall schedule-step 0))
-                         (funcall render))
-                        (:list-entries entries)
-                        (:retry-package
-                         (let* ((target-pkg (if (symbolp arg) arg (intern (format "%s" arg))))
-                                (entry (assq target-pkg entries)))
-                           (unless entry
-                             (user-error "Package %s is not in this progress buffer" target-pkg))
-                           (when (or (memq target-pkg remaining)
-                                     (map-contains-key active-builds target-pkg))
-                             (user-error "Package %s is already queued or running" target-pkg))
-                           (when (and (eq stage 'done)
-                                      (bound-and-true-p arch-elpa--active-cancel-handle)
-                                      (not (eq arch-elpa--active-cancel-handle cancel-fn)))
-                             (user-error "Another Arch ELPA package operation is currently running"))
-                           (let* ((ver (arch-elpa--installed-version target-pkg))
-                                  (ts (arch-elpa--package-previous-timestamps target-pkg ver)))
-                             (setf (nth 1 entry) "[ ]"
-                                   (nth 2 entry) ver
-                                   (nth 3 entry) nil
-                                   (nth 4 entry) (append (list :work-item t :up-to-date nil) ts)))
-                           (unless (eq act 'repo-install)
-                             (cl-pushnew target-pkg retry-overrides))
-                           (if (not (eq stage 'done))
-                               (progn
-                                 (when (eq stage 'quickstart) (setq stage 'packages))
-                                 (setq remaining (cons target-pkg remaining))
-                                 (funcall render)
-                                 (when (and (not cur-paused)
-                                            (< (map-length active-builds)
-                                               (funcall effective-worker-limit)))
-                                   (funcall schedule-step 0)))
-                             (setq remaining (list target-pkg)
-                                   results nil
-                                   idle-targets (copy-sequence leased-targets)
-                                   stage 'packages
-                                   end-time nil
-                                   main-work-start nil
-                                   active-span-start nil
-                                   cur-paused nil
-                                   timer nil
-                                   heartbeat nil
-                                   quickstart-state "[ ]"
-                                   cleanup-state "[ ]"
-                                   global-state "Working")
-                             (when (buffer-live-p buffer)
-                               (with-current-buffer buffer
-                                 (setf (plist-get arch-elpa--progress-context :running) t
-                                       (plist-get arch-elpa--progress-context :paused) nil
-                                       (plist-get arch-elpa--progress-context :end-time) nil)))
-                             (funcall render)
-                             (if sync
-                                 (progn
-                                   (while (and (not (eq stage 'done)) (not cur-paused))
-                                     (funcall step))
-                                   results)
-                               (setq arch-elpa--active-cancel-handle cancel-fn)
-                               (funcall start-heartbeat)
-                               (funcall schedule-step 0)))))
-                        (:render (funcall render))))))
-      (if sync
+         (cur-workers (if (eq act 'repo-install)
+                          (arch-elpa--resolve-local-workers workers)
+                        1))
+         (pkg-targets
+          (seq-map (lambda (pkg)
+                     (list :pkg pkg
+                           :from (arch-elpa--installed-version pkg)
+                           :to (arch-elpa--archive-version pkg)
+                           :force (and force t)))
+                   pkgs))
+         (plan (hitl-plan-create
+                :domain 'arch-elpa
+                :description (format "ELPA %s (%d packages)" act (length pkgs))
+                :targets (list (list :kind 'refresh :refresh (and refresh t)))
+                :ops '(refresh-archives)
+                :metadata (list :async (not sync)
+                                :yield-delay cur-delay
+                                :concurrency cur-workers
+                                :confirm-step cur-confirm)))
+         (session (list :plan plan
+                        :action act
+                        :stream (or stream 'snapshot)
+                        :force (and force t)
+                        :callback callback
+                        :sync (and sync t)
+                        :workers cur-workers
+                        :captured-archives (copy-alist package-archives)
+                        :captured-priorities (and (boundp 'package-archive-priorities)
+                                                  (copy-alist package-archive-priorities))
+                        :initial-archives (arch-elpa--capture-archive-times)
+                        :refresh-state (if refresh "[ ]" "[-]")
+                        :results nil
+                        :active-builds (make-hash-table :test #'equal)
+                        :sprite-times (make-hash-table :test #'equal)
+                        :leased-targets nil
+                        :idle-targets nil
+                        :targets-requested 0
+                        :targets-initialized nil))
+         (buf nil)
+         (cancel-fn (lambda (&optional _)
+                      (hitl-plan-async-cancel plan)
+                      (when (eq arch-elpa--active-plan plan)
+                        (setq arch-elpa--active-plan nil
+                              arch-elpa--active-cancel-handle nil)))))
+    (setf (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)) session)
+    (hitl-plan-add-op plan act pkg-targets)
+    (hitl-plan-add-op plan 'quickstart-refresh (list (list :kind 'quickstart)))
+    (setq buf (hitl-plan-review plan nil))
+    (arch-elpa--display-progress-buffer buf)
+    (setq arch-elpa--active-plan plan
+          arch-elpa--active-cancel-handle cancel-fn)
+    (cond
+     (sync
+      (unwind-protect
           (progn
-            (while (and (not (eq stage 'done)) (not cur-paused))
-              (funcall step))
-            results)
-        (unless cur-paused
-          (funcall schedule-step 0))
-        (funcall start-heartbeat)
-        (setq arch-elpa--active-cancel-handle cancel-fn)
-        cancel-fn))))
+            (hitl-plan-execute plan)
+            (hitl-plan-ui-refresh-plan plan))
+        (when (eq arch-elpa--active-plan plan)
+          (setq arch-elpa--active-plan nil
+                arch-elpa--active-cancel-handle nil)))
+      (nreverse (copy-sequence (plist-get session :results))))
+     (paused
+      (setf (hitl-plan-status plan) 'paused)
+      (hitl-plan-save plan)
+      (hitl-plan-ui-refresh-plan plan)
+      cancel-fn)
+     (t
+      (hitl-plan-execute-async
+       plan
+       :yield-delay cur-delay
+       :concurrency cur-workers
+       :confirm-step cur-confirm
+       :on-finish (lambda (p)
+                    (when (eq arch-elpa--active-plan p)
+                      (setq arch-elpa--active-plan nil
+                            arch-elpa--active-cancel-handle nil))))
+      cancel-fn))))
 
 ;;; Public Entrypoints
 

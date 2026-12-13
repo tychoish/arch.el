@@ -193,7 +193,7 @@
         (should (equal (sort (copy-sequence installed) #'string-lessp)
                        '(boot-a boot-b)))
         (should-not displayed)
-        (should-not (get-buffer arch-elpa--progress-buffer-name))
+        (should-not arch-elpa--active-plan)
         (should (= (length cb-res) 2)))
       ;; Sync install when already installed does not fail and skips reinstall.
       (setq installed '(boot-a))
@@ -246,19 +246,23 @@
       (delete-directory tmp t))))
 
 (ert-deftest arch-elpa-bootstrap-test-upgrade-group-and-progress-mode ()
-  "Interactive group upgrade renders `*Arch ELPA Progress*' and honors bury setting."
+  "Interactive group upgrade renders a `hitl-plan-mode' buffer and honors bury setting."
   (dlet ((arch-elpa-packages-list '(pkg-u1 pkg-u2))
          (arch-elpa-upgrade-packages-list '(pkg-u1 pkg-u2))
          (arch-elpa-package-groups '((core . (pkg-u1 pkg-u2))))
          (arch-elpa-bootstrap-finished-functions nil)
          (arch-elpa--active-cancel-handle nil)
+         (arch-elpa--active-plan nil)
          (arch-bury-progress-buffers t)
+         (hitl-plan-directory (make-temp-file "arch-elpa-plan-" t))
+         (hitl-plan--store (make-hash-table :test #'equal))
          (package-archives '(("gnu" . "https://elpa.gnu.org/packages/")))
          (package-archive-contents '((dummy))))
     (let ((displayed nil)
           (buried nil)
           (queue nil)
-          (finished nil))
+          (finished nil)
+          plan-buf)
     (unwind-protect
         (cl-letf (((symbol-function 'package-initialize) #'ignore)
                   ((symbol-function 'package-refresh-contents) #'ignore)
@@ -268,8 +272,9 @@
                   ((symbol-function 'bury-buffer)
                    (lambda (buf &rest _) (push (buffer-name buf) buried)))
                   ((symbol-function 'run-at-time)
-                   (lambda (_delay repeat fn &rest _)
-                     (unless repeat (setq queue (append queue (list fn))))
+                   (lambda (_delay repeat fn &rest args)
+                     (when (and (not repeat) (not (eq fn #'undo-auto--boundary-timer)))
+                       (setq queue (append queue (list (lambda () (apply fn args))))))
                      'fake-timer))
                   ((symbol-function 'cancel-timer) #'ignore)
                   ((symbol-function 'arch-elpa--package-up-to-date-p)
@@ -278,30 +283,33 @@
                    (lambda (pkg &rest _)
                      (list :pkg pkg :status :upgraded :from "1.0" :to "2.0"))))
           (arch-elpa-upgrade-group 'core)
+          (should arch-elpa--active-plan)
+          (setq plan-buf (hitl-plan-ui-buffer-name arch-elpa--active-plan))
           (should-not displayed)
-          (should (member arch-elpa--progress-buffer-name buried))
-          (with-current-buffer arch-elpa--progress-buffer-name
-            (should (derived-mode-p 'arch-elpa-progress-mode))
+          (should (member plan-buf buried))
+          (with-current-buffer plan-buf
+            (should (derived-mode-p 'hitl-plan-mode))
             (should (string-match-p "pkg-u1" (buffer-string))))
-          ;; First step refreshes, then packages run one per tick.
+          ;; Refresh + package steps + quickstart run cooperatively one per tick.
           (while queue (funcall (pop queue)))
-          (with-current-buffer arch-elpa--progress-buffer-name
-            (should (string-match-p "Arch ELPA package upgrade \\[Completed\\]"
-                                    (buffer-string)))
-            (should (string-match-p "\\[x\\] pkg-u1: 2.0" (buffer-string)))
-            (should (string-match-p "\\[x\\] pkg-u2: 2.0" (buffer-string))))
+          (with-current-buffer plan-buf
+            (should (string-match-p "HITL plan .*\\[complete\\]" (buffer-string)))
+            (should (string-match-p "\\[✓\\].*pkg-u1 (.*2\\.0)" (buffer-string)))
+            (should (string-match-p "\\[✓\\].*pkg-u2 (.*2\\.0)" (buffer-string))))
           ;; Also verify non-buried display when arch-bury-progress-buffers is nil.
           (setq arch-bury-progress-buffers nil
                 displayed nil
                 buried nil)
           (arch-elpa-upgrade-packages '(pkg-u1) :sync t
                                       :callback (lambda (res) (setq finished res)))
-          (should (member arch-elpa--progress-buffer-name displayed))
+          (should (seq-some (lambda (b) (string-prefix-p "*hitl-plan: " b)) displayed))
           (should (= (length finished) 1)))
-      (when-let* ((buf (get-buffer arch-elpa--progress-buffer-name)))
-        (with-current-buffer buf
-          (setq-local kill-buffer-query-functions nil))
-        (kill-buffer buf))))))
+      (dolist (b (buffer-list))
+        (when (string-prefix-p "*hitl-plan: " (buffer-name b))
+          (with-current-buffer b
+            (setq-local kill-buffer-query-functions nil))
+          (kill-buffer b)))
+      (delete-directory hitl-plan-directory t)))))
 
 (ert-deftest arch-elpa-bootstrap-test-local-install-guards ()
   "Local source builds signal clear `user-error' without elpaish, and succeed when loaded."
@@ -349,8 +357,7 @@
                  arch-elpa-cancel
                  arch-elpa-reactivate-packages
                  arch-elpa-refresh-package-quickstart
-                 arch-elpa-clean-stale-packages
-                 arch-elpa-progress-mode)))
+                 arch-elpa-clean-stale-packages)))
     (unwind-protect
         (progn
           (when (fboundp 'loaddefs-generate)

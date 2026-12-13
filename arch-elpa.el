@@ -31,6 +31,12 @@
 (require 'arch-elpa-bootstrap)
 (require 'compat)
 
+(declare-function elpaish-recipe-summary "elpaish" (recipe))
+(declare-function elpaish-recipe-repository-path "elpaish" (recipe))
+(declare-function elpaish-recipe-origin "elpaish" (recipe))
+(declare-function elpaish--local-repo-path "elpaish" (recipe))
+(defvar elpaish-registry)
+
 (defvar-local arch-elpa--view-cached nil
   "Non-nil after this view's scoped package pool has been populated.")
 
@@ -65,41 +71,68 @@ internally via `package--archives-initialize'."
               (available (arch-elpa--available-desc name)))
     (version-list-< (package-desc-version installed) (package-desc-version available))))
 
+(defun arch-elpa--registry-recipe (name)
+  "Return the registered `elpaish-recipe' for NAME when `elpaish' is loaded."
+  (when (and (boundp 'elpaish-registry)
+             (hash-table-p elpaish-registry))
+    (or (map-elt elpaish-registry (symbol-name name))
+        (map-elt elpaish-registry name))))
+
 (defun arch-elpa--all-names ()
   "Return a sorted list of all known package name symbols.
-Union of installed packages and packages available from configured archives."
+Union of installed packages, archive packages, and ELPAish registry recipes."
   (arch-elpa--ensure-initialized)
-  (thread-last (append (map-keys package-alist) (map-keys package-archive-contents))
-    (delete-dups)
-    (seq-sort #'string-lessp)))
+  (let ((registry-names
+         (when (and (boundp 'elpaish-registry) (hash-table-p elpaish-registry))
+           (seq-map (lambda (k) (if (symbolp k) k (intern k)))
+                    (map-keys elpaish-registry)))))
+    (thread-last (append (map-keys package-alist)
+                         (map-keys package-archive-contents)
+                         registry-names)
+      (delete-dups)
+      (seq-sort #'string-lessp))))
 
 (cl-defstruct (arch-elpa-pkg (:constructor arch-elpa-pkg--make) (:copier nil))
   "Represents an Emacs Lisp package known to `package.el'."
-  name          ; symbol
-  version       ; string, "-" when unknown
-  archive       ; string, e.g. "melpa", "gnu", "builtin", "unknown"
-  summary       ; string
-  installed-p   ; boolean
-  upgradeable-p ; boolean
-  built-in-p)   ; boolean — no installed or available desc, but Emacs ships it
+  name                ; symbol
+  version             ; string, "-" when unknown
+  archive             ; string, e.g. "melpa", "gnu", "builtin", "unknown"
+  summary             ; string
+  installed-p         ; boolean
+  upgradeable-p       ; boolean
+  built-in-p          ; boolean — no installed or available desc, but Emacs ships it
+  elpaish-recipe-p    ; boolean — registered in `elpaish-registry'
+  elpaish-configured-p ; boolean — in `arch-elpa-packages-list' or upgrade list
+  elpaish-upgrade-p)  ; boolean — in `arch-elpa-upgrade-packages-list'
 
 (defun arch-elpa--pkg-for-name (name)
   "Build an `arch-elpa-pkg' struct for package NAME symbol."
   (let* ((installed (arch-elpa--installed-desc name))
          (available (arch-elpa--available-desc name))
          (desc (or installed available))
+         (recipe (arch-elpa--registry-recipe name))
          (archive (cond
                    ((and desc (package-desc-archive desc)))
+                   (recipe "elpaish")
                    ((package-built-in-p name) "builtin")
-                   (t "unknown"))))
+                   (t "unknown")))
+         (summary (or (and desc (package-desc-summary desc))
+                      (and recipe (fboundp 'elpaish-recipe-summary)
+                           (elpaish-recipe-summary recipe))
+                      ""))
+         (upgrade-tracked (and (memq name arch-elpa-upgrade-packages-list) t))
+         (configured (and (or upgrade-tracked (memq name arch-elpa-packages-list)) t)))
     (arch-elpa-pkg--make
      :name name
      :version (if desc (package-version-join (package-desc-version desc)) "-")
      :archive archive
-     :summary (or (and desc (package-desc-summary desc)) "")
+     :summary (or summary "")
      :installed-p (and installed t)
      :upgradeable-p (arch-elpa--upgradeable-p name)
-     :built-in-p (and (not installed) (not available) (package-built-in-p name) t))))
+     :built-in-p (and (not installed) (not available) (not recipe) (package-built-in-p name) t)
+     :elpaish-recipe-p (and recipe t)
+     :elpaish-configured-p configured
+     :elpaish-upgrade-p upgrade-tracked)))
 
 ;;; Tabulated list view
 
@@ -125,6 +158,14 @@ Union of installed packages and packages available from configured archives."
    ((arch-elpa-pkg-installed-p pkg) (propertize "installed" 'face 'arch-face-installed))
    (t (propertize "avail" 'face 'arch-face-available))))
 
+(defun arch-elpa--format-archive (pkg)
+  "Format Archive column for PKG, surfacing ELPAish recipe provenance."
+  (let ((archive (arch-elpa-pkg-archive pkg)))
+    (if (and (arch-elpa-pkg-elpaish-recipe-p pkg)
+             (not (equal archive "elpaish")))
+        (format "%s [elpaish]" archive)
+      archive)))
+
 (defun arch-elpa--build-entry (pkg)
   "Build a tabulated-list entry for `arch-elpa-pkg' PKG."
   (list pkg
@@ -133,7 +174,7 @@ Union of installed packages and packages available from configured archives."
                      'face (if (map-elt arch-elpa--marked (arch-elpa-pkg-name pkg))
                                'arch-face-pkg-link-marked
                              'arch-face-pkg-link))
-         (arch-elpa-pkg-archive pkg)
+         (arch-elpa--format-archive pkg)
          (arch-elpa--pkg-status pkg)
          (if (arch-elpa-pkg-upgradeable-p pkg)
              (propertize (arch-elpa-pkg-version pkg) 'face 'arch-face-version-old)
@@ -148,8 +189,11 @@ Union of installed packages and packages available from configured archives."
   "r"     #'arch-elpa-list-remove
   "u"     #'arch-elpa-list-upgrade
   "U"     #'arch-elpa-list-upgrade-all
+  "x u"   #'arch-elpa-list-upgrade-marked
   "v i"   #'arch-elpa-list-view-installed
   "v u"   #'arch-elpa-list-view-upgradeable
+  "v t"   #'arch-elpa-list-view-tracked
+  "v r"   #'arch-elpa-list-view-elpaish
   "f"     #'dashux-filter
   "F"     #'arch-elpa-list-filter-clear
   "w"     #'arch-elpa-list-toggle-wide
@@ -182,7 +226,7 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
   (setq tabulated-list-format
         (vector
          '("Name"     30 t)
-         '("Archive"  10 t)
+         '("Archive"  16 t)
          '("Status"    9 t)
          '("Version"  14 t)
          '("Summary"  44 nil)))
@@ -194,6 +238,8 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
         (views (copy-keymap dashux-map)))
     (keymap-set views "i" #'arch-elpa-list-view-installed)
     (keymap-set views "u" #'arch-elpa-list-view-upgradeable)
+    (keymap-set views "t" #'arch-elpa-list-view-tracked)
+    (keymap-set views "r" #'arch-elpa-list-view-elpaish)
     (keymap-set views "g" #'arch-elpa-list-view-deps-of-dependents)
     (keymap-set map "v" (cons "views" views))
     (setq-local minor-mode-overriding-map-alist
@@ -356,14 +402,20 @@ dependency summary in the echo area (or show info with prefix argument)."
 
 (defun arch-elpa--filter-tracked-p (pkg)
   "Return non-nil if PKG is registered in the install or upgrade catalog."
-  (let ((name (arch-elpa-pkg-name pkg)))
-    (or (memq name arch-elpa-packages-list)
-        (memq name arch-elpa-upgrade-packages-list))))
+  (or (arch-elpa-pkg-elpaish-configured-p pkg)
+      (let ((name (arch-elpa-pkg-name pkg)))
+        (or (memq name arch-elpa-packages-list)
+            (memq name arch-elpa-upgrade-packages-list)))))
 
 (defun arch-elpa--filter-commit-tracked-p (pkg)
   "Return non-nil if PKG has an installed `.elpaish-commit' marker."
   (and (arch-elpa-pkg-installed-p pkg)
        (not (null (arch-elpa--read-installed-commit (arch-elpa-pkg-name pkg))))))
+
+(defun arch-elpa--filter-elpaish-recipe-p (pkg)
+  "Return non-nil if PKG has a recipe registered in `elpaish-registry'."
+  (or (arch-elpa-pkg-elpaish-recipe-p pkg)
+      (not (null (arch-elpa--registry-recipe (arch-elpa-pkg-name pkg))))))
 
 (defconst arch-elpa--filter-options
   '(("upgradeable"       arch-elpa--filter-upgradeable-p       "has an available upgrade")
@@ -372,6 +424,7 @@ dependency summary in the echo area (or show info with prefix argument)."
     ("built-in"          arch-elpa--filter-built-in-p          "ships with Emacs, no package.el entry")
     ("tracked"           arch-elpa--filter-tracked-p           "registered in arch-elpa catalog")
     ("commit-tracked"    arch-elpa--filter-commit-tracked-p    "has .elpaish-commit marker")
+    ("elpaish-recipe"    arch-elpa--filter-elpaish-recipe-p    "has recipe in elpaish-registry")
     ("zero-dependencies" arch-elpa--filter-zero-dependencies-p "installed with no dependencies (leaf)")
     ("zero-dependents"   arch-elpa--filter-zero-dependents-p   "installed with no dependents (top-level)"))
   "Alist of (label predicate-symbol description) for arch-elpa-list filters.")
@@ -396,6 +449,7 @@ Arbitrary closures are unsupported; register a dashux attribute instead."
                               (upgradeable . arch-elpa--filter-upgradeable-p)
                               (tracked . arch-elpa--filter-tracked-p)
                               (commit-tracked . arch-elpa--filter-commit-tracked-p)
+                              (elpaish-recipe . arch-elpa--filter-elpaish-recipe-p)
                               (zero-dependencies . arch-elpa--filter-zero-dependencies-p)
                               (zero-dependents . arch-elpa--filter-zero-dependents-p))))))
     (unless status (user-error "Unsupported filter %s; register a dashux attribute" label))
@@ -410,6 +464,16 @@ Arbitrary closures are unsupported; register a dashux attribute instead."
   "Show upgradeable packages in the current list."
   (interactive)
   (dashux-add-clause '(status + upgradeable)))
+
+(defun arch-elpa-list-view-tracked ()
+  "Show catalog-tracked packages in the current list."
+  (interactive)
+  (dashux-add-clause '(status + tracked)))
+
+(defun arch-elpa-list-view-elpaish ()
+  "Show packages with a recipe in `elpaish-registry'."
+  (interactive)
+  (dashux-add-clause '(status + elpaish-recipe)))
 
 (defun arch-elpa-list-view-zero-dependencies ()
   "Filter the list to installed packages with zero dependencies."
@@ -567,11 +631,18 @@ If TARGET-PKG is nil, prompt with ACR."
          'upgrade)))))
 
 (defun arch-elpa-show-progress ()
-  "Switch to the `*Arch ELPA Progress*' buffer if it exists."
+  "Switch to the active ELPA `hitl-plan' progress buffer, or resume one."
   (interactive)
-  (if-let* ((buf (get-buffer arch-elpa--progress-buffer-name)))
-      (pop-to-buffer buf)
-    (user-error "No Arch ELPA progress buffer is currently open")))
+  (cond
+   ((and arch-elpa--active-plan
+         (get-buffer (hitl-plan-ui-buffer-name arch-elpa--active-plan)))
+    (pop-to-buffer (hitl-plan-ui-buffer-name arch-elpa--active-plan)))
+   (arch-elpa--active-plan
+    (hitl-plan-review arch-elpa--active-plan))
+   ((hitl-plan-list nil nil 'arch-elpa)
+    (hitl-plan-resume nil nil 'arch-elpa))
+   (t
+    (user-error "No Arch ELPA progress buffer is currently open"))))
 
 (defun arch-elpa-toggle-quickstart ()
   "Toggle `package-quickstart' and refresh quickstart metadata when enabled."
@@ -740,6 +811,16 @@ If TARGET-PKG is nil, prompt with ACR."
             (arch--yaml-insert-pair "catalog" (if in-upgrade "upgrade" "install")))
           (when groups
             (arch--yaml-insert-pair "groups" (string-join groups ", "))))
+        (when-let* ((recipe (arch-elpa--registry-recipe sym)))
+          (arch--yaml-insert-pair "elpaish-recipe" "true")
+          (when-let* ((src (or (and (fboundp 'elpaish--local-repo-path)
+                                    (elpaish--local-repo-path recipe))
+                               (and (fboundp 'elpaish-recipe-repository-path)
+                                    (elpaish-recipe-repository-path recipe)))))
+            (arch--yaml-insert-pair "elpaish-source" src))
+          (when-let* ((origin (and (fboundp 'elpaish-recipe-origin)
+                                   (elpaish-recipe-origin recipe))))
+            (arch--yaml-insert-pair "elpaish-origin" (format "%s" origin))))
         (arch-elpa--insert-pkg-list "depends-on" (plist-get dep-info :dependencies))
         (arch-elpa--insert-pkg-list "required-by" (plist-get dep-info :dependents))
         (arch-elpa--insert-pkg-list "deps-of-dependents" (plist-get dep-info :deps-of-dependents))
@@ -828,26 +909,49 @@ If TARGET-PKG is nil, prompt with ACR."
   (tabulated-list-print t))
 
 (defun arch-elpa-list-install-marked ()
-  "Install all marked packages via `arch-elpa-bootstrap'."
+  "Install all marked packages via `arch-elpa' `hitl-plan'."
   (interactive)
-  (let ((names (or (map-keys arch-elpa--marked) (user-error "No packages marked"))))
+  (let ((names (or (map-keys arch-elpa--marked) (user-error "No packages marked")))
+        (list-buf (and (derived-mode-p 'arch-elpa-list-mode) (current-buffer))))
     (when (yes-or-no-p (format "Install %d marked packages? " (length names)))
-      (arch-elpa--do-packages names :action 'install :refresh nil)
-      (clrhash arch-elpa--marked)
-      (arch-elpa-list-refresh))))
+      (arch-elpa--upgrade-run
+       names nil (and noninteractive t) nil
+       (lambda (_res)
+         (when (buffer-live-p list-buf)
+           (with-current-buffer list-buf
+             (clrhash arch-elpa--marked)
+             (arch-elpa-list-refresh))))
+       'install))))
 
 (defun arch-elpa-list-remove-marked ()
-  "Remove all marked, installed packages via `package-delete'."
+  "Remove all marked, installed packages via `arch-elpa' `hitl-plan'."
   (interactive)
-  (let ((names (or (map-keys arch-elpa--marked) (user-error "No packages marked"))))
+  (let ((names (or (map-keys arch-elpa--marked) (user-error "No packages marked")))
+        (list-buf (and (derived-mode-p 'arch-elpa-list-mode) (current-buffer))))
     (when (yes-or-no-p (format "Remove %d marked packages? " (length names)))
-      (seq-do (lambda (name)
-                (when-let* ((desc (arch-elpa--installed-desc name)))
-                  (package-delete desc)))
-              names)
-      (arch-elpa-schedule-quickstart-refresh)
-      (clrhash arch-elpa--marked)
-      (arch-elpa-list-refresh))))
+      (arch-elpa--upgrade-run
+       names nil (and noninteractive t) nil
+       (lambda (_res)
+         (when (buffer-live-p list-buf)
+           (with-current-buffer list-buf
+             (clrhash arch-elpa--marked)
+             (arch-elpa-list-refresh))))
+       'remove))))
+
+(defun arch-elpa-list-upgrade-marked ()
+  "Upgrade all marked packages via `arch-elpa-bootstrap'."
+  (interactive)
+  (let ((names (or (map-keys arch-elpa--marked) (user-error "No packages marked")))
+        (list-buf (and (derived-mode-p 'arch-elpa-list-mode) (current-buffer))))
+    (when (yes-or-no-p (format "Upgrade %d marked packages? " (length names)))
+      (arch-elpa--upgrade-run
+       names nil (and noninteractive t) nil
+       (lambda (_res)
+         (when (buffer-live-p list-buf)
+           (with-current-buffer list-buf
+             (clrhash arch-elpa--marked)
+             (arch-elpa-list-refresh))))
+       'upgrade))))
 
 (defun arch-elpa-list-actions ()
   "ACR interface of actions for the package at point."
@@ -896,6 +1000,7 @@ If TARGET-PKG is nil, prompt with ACR."
     ("M"   "Unmark all"      arch-elpa-list-unmark-all)
     ("xi"  "Install marked"  arch-elpa-list-install-marked)
     ("xr"  "Remove marked"   arch-elpa-list-remove-marked)
+    ("xu"  "Upgrade marked"  arch-elpa-list-upgrade-marked)
     ("xl"  "Install local"   arch-elpa-install-local)
     ("xs"  "Progress buffer" arch-elpa-show-progress)
     ("xq"  "Toggle quickstart" arch-elpa-toggle-quickstart)]
@@ -907,6 +1012,8 @@ If TARGET-PKG is nil, prompt with ACR."
     ("f"   "Filter"          arch-elpa-list-filter)
     ("vi"  "Installed"       arch-elpa-list-view-installed)
     ("vu"  "Upgradeable"     arch-elpa-list-view-upgradeable)
+    ("vt"  "Tracked"         arch-elpa-list-view-tracked)
+    ("vr"  "ELPAish recipes" arch-elpa-list-view-elpaish)
     ("vc"  "Clean stale"     arch-elpa-clean-stale-packages)
     ("ve"  "Refresh quickstart" arch-elpa-refresh-package-quickstart)
     ("0d"  "Zero deps view"  arch-elpa-list-view-zero-dependencies)
@@ -948,7 +1055,7 @@ If TARGET-PKG is nil, prompt with ACR."
   :attributes
   (list
    (arch--view-attribute
-    'status 'multi '(installed available built-in upgradeable tracked commit-tracked zero-dependencies zero-dependents marked)
+    'status 'multi '(installed available built-in upgradeable tracked commit-tracked elpaish-recipe zero-dependencies zero-dependents marked)
     (lambda (pkg value)
       (if (eq value 'marked)
           (map-elt arch-elpa--marked (arch-elpa-pkg-name pkg))
@@ -959,6 +1066,7 @@ If TARGET-PKG is nil, prompt with ACR."
                             (upgradeable . arch-elpa--filter-upgradeable-p)
                             (tracked . arch-elpa--filter-tracked-p)
                             (commit-tracked . arch-elpa--filter-commit-tracked-p)
+                            (elpaish-recipe . arch-elpa--filter-elpaish-recipe-p)
                             (zero-dependencies . arch-elpa--filter-zero-dependencies-p)
                             (zero-dependents . arch-elpa--filter-zero-dependents-p))))
          pkg))))

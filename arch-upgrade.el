@@ -1,12 +1,15 @@
 ;;; arch-upgrade.el --- On-demand package upgrade groups -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Configured package groups with a serial, asynchronous progress driver.
-;; Full system upgrades remain available through `arch-upgrade-all'.
+;; Configured package groups executed through `hitl-plan' with a serial,
+;; asynchronous worker driver.  Full system upgrades remain available through
+;; `arch-upgrade-all'.
 
 ;;; Code:
 
 (require 'arch)
+(require 'hitl-plan)
+(require 'hitl-plan-ui)
 
 (defcustom arch-upgrade-packages-list nil
   "Package names to upgrade with `arch-upgrade-packages'.
@@ -21,18 +24,8 @@ Each group is upgraded on demand with `arch-upgrade-group' on the selected host.
   :type '(alist :key-type symbol :value-type (repeat string))
   :group 'arch)
 
-(cl-defstruct (arch-upgrade--item (:constructor arch-upgrade--make-item))
-  "Progress for one package upgrade."
-  name (state 'pending) (message ""))
-
-(defvar-local arch-upgrade--entries nil "Package upgrade items in execution order.")
-(defvar-local arch-upgrade--backend nil "Backend captured for this upgrade session.")
-(defvar-local arch-upgrade--aur-names nil "AUR package names in this session.")
-(defvar-local arch-upgrade--active nil "Active or queued package item.")
-(defvar-local arch-upgrade--paused nil "Whether to wait before the next package.")
-(defvar-local arch-upgrade--cancelled nil "Whether this session was cancelled.")
-(defvar-local arch-upgrade--callback nil "Callback identifying this session's worker.")
-(defvar-local arch-upgrade--worker nil "Worker output buffer for this session.")
+(defvar arch-upgrade--sessions (make-hash-table :test #'equal)
+  "Runtime state for active `arch' upgrade plans keyed by plan ID.")
 
 (defun arch-upgrade--names (packages)
   "Validate PACKAGES and return unique string names in their original order."
@@ -52,168 +45,165 @@ Accept strings, symbols, or lists of either.  Return the resulting list."
   (setq arch-upgrade-packages-list
         (arch-upgrade--names (append arch-upgrade-packages-list packages))))
 
-(defun arch-upgrade--refresh ()
-  "Refresh the current progress buffer without moving the reader."
-  (setq tabulated-list-entries
-        (seq-map (lambda (item)
-                   (list (arch-upgrade--item-name item)
-                         (vector (arch-upgrade--item-name item)
-                                 (symbol-name (arch-upgrade--item-state item))
-                                 (arch-upgrade--item-message item))))
-                 arch-upgrade--entries))
-  (setq header-line-format
-        (format "%s | %s | %d/%d done | 1 worker | %s"
-                (or arch-host "local") arch-default-backend
-                (seq-count (lambda (item) (eq (arch-upgrade--item-state item) 'done))
-                           arch-upgrade--entries)
-                (length arch-upgrade--entries)
-                (cond (arch-upgrade--cancelled "Cancelled")
-                      (arch-upgrade--paused "Paused: c continue, R retry")
-                      (arch-upgrade--active "Working (RET: output)")
-                      (t "Finished"))))
-  (tabulated-list-print t))
+(defun arch-upgrade--format-target (target)
+  "Return (HOST . LABEL) for an `arch' `hitl-plan' TARGET."
+  (let ((host (or (plist-get target :host) "local"))
+        (name (or (plist-get target :name) "?"))
+        (backend (or (plist-get target :backend) "pacman"))
+        (aur (plist-get target :aur)))
+    (cons host (if aur (format "%s (%s, AUR)" name backend)
+                 (format "%s (%s)" name backend)))))
 
-(defun arch-upgrade--finish (buffer item process)
-  "Update ITEM in BUFFER after PROCESS finishes, then run the next item."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (setq arch-upgrade--active nil)
+(defun arch-upgrade--visit-target (target &optional _other-window)
+  "Inspect worker output or package info for `arch' TARGET."
+  (let ((arch-host (plist-get target :host))
+        (arch-default-backend (or (plist-get target :backend) arch-default-backend))
+        (worker (arch--worker-buffer)))
+    (if (buffer-live-p worker)
+        (display-buffer worker)
+      (arch-show-info (plist-get target :name)))))
+
+(defun arch-upgrade--format-summary (plan)
+  "Return summary header pairs for an `arch' `hitl-plan' PLAN."
+  (let* ((meta (hitl-plan-metadata plan))
+         (host (or (plist-get meta :host) "local"))
+         (backend (or (plist-get meta :backend) "pacman")))
+    (list (cons "Host" (format "%s (%s)" host backend)))))
+
+(defun arch-upgrade--dispatch-step (mode)
+  "Dispatch current `hitl-plan' step asynchronously under MODE.
+MODE is `upgrade' or `abs-install'."
+  (let* ((plan hitl-plan-current-plan)
+         (step hitl-plan-current-step)
+         (step-id (hitl-plan-step-id step))
+         (target hitl-plan-current-target)
+         (meta (hitl-plan-metadata plan))
+         (host (or (plist-get target :host) (plist-get meta :host)))
+         (backend-name (or (plist-get target :backend) (plist-get meta :backend) arch-default-backend))
+         (aur-backend (or (plist-get meta :aur-backend) arch-aur-backend))
+         (aur-method (or (plist-get target :aur-method) (plist-get meta :aur-method) arch-aur-install-method))
+         (name (plist-get target :name))
+         (aur-p (or (eq mode 'abs-install) (plist-get target :aur)))
+         (arch-host host)
+         (arch-default-backend backend-name)
+         (arch-aur-backend aur-backend)
+         (arch-aur-install-method aur-method)
+         (backend (arch--default-backend))
+         (session (map-elt arch-upgrade--sessions (hitl-plan-id plan)))
+         (worker (or (plist-get session :worker) (arch--worker-buffer)))
+         (callback nil))
+    (unless session
+      (setq session (list :worker worker :host host :backend backend-name
+                          :active-callback nil :active-step-id nil))
+      (setf (map-elt arch-upgrade--sessions (hitl-plan-id plan)) session))
+    (setq callback
+          (lambda (process)
+            (when (and session (eq (plist-get session :active-step-id) step-id))
+              (setf (plist-get session :active-callback) nil
+                    (plist-get session :active-step-id) nil))
+            (if (and process (eq (process-status process) 'exit)
+                     (zerop (process-exit-status process)))
+                (hitl-plan-complete-step plan step-id 'done)
+              (hitl-plan-complete-step
+               plan step-id 'failed
+               (if process
+                   (format "%s: %d" (process-status process) (process-exit-status process))
+                 "Could not start worker")))))
+    (setq session (plist-put session :active-callback callback))
+    (setq session (plist-put session :active-step-id step-id))
+    (setq session (plist-put session :worker worker))
+    (setf (map-elt arch-upgrade--sessions (hitl-plan-id plan)) session)
+    (let ((arch--operation-callback callback))
       (cond
-       (arch-upgrade--cancelled
-        (setf (arch-upgrade--item-state item) 'cancelled))
-       ((and process (eq (process-status process) 'exit)
-             (zerop (process-exit-status process)))
-        (setf (arch-upgrade--item-state item) 'done)
-        (setf (arch-upgrade--item-message item) ""))
+       ((eq mode 'abs-install)
+        (let ((arch--aur-operation 'upgrade))
+          (funcall (or (arch-backend-abs-install-fn (arch--aur-backend))
+                       (user-error "Backend does not support ABS"))
+                   name)))
+       (aur-p
+        (pcase aur-method
+          ('abs
+           (let ((arch--aur-operation 'upgrade))
+             (funcall (or (arch-backend-abs-install-fn (arch--aur-backend))
+                          (user-error "Backend does not support ABS"))
+                      name)))
+          ('helper
+           (funcall (or (arch-backend-aur-batch-fn (arch--aur-backend))
+                        (user-error "Backend does not support AUR helper upgrades"))
+                    (list name) 'upgrade))
+          (_ (user-error "Invalid AUR install method"))))
        (t
-        (setq arch-upgrade--paused t)
-        (setf (arch-upgrade--item-state item) 'failed)
-        (setf (arch-upgrade--item-message item)
-              (if process
-                  (format "%s: %d" (process-status process) (process-exit-status process))
-                "Could not start worker"))))
-      (arch-upgrade--refresh)
-      (arch-upgrade--step buffer))))
+        (funcall (or (arch-backend-upgrade-fn backend)
+                     (user-error "Backend does not support upgrades"))
+                 name))))
+    (hitl-plan-async "Queued/running")))
 
-(defun arch-upgrade--step (buffer)
-  "Start the next pending package in progress BUFFER when ready."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (unless (or arch-upgrade--active arch-upgrade--paused arch-upgrade--cancelled)
-        (when-let* ((item (seq-find (lambda (entry) (eq (arch-upgrade--item-state entry) 'pending))
-                                    arch-upgrade--entries)))
-          (setq arch-upgrade--active item)
-          (setf (arch-upgrade--item-state item) 'active)
-          (setf (arch-upgrade--item-message item) "Queued/running")
-          (setq arch-upgrade--callback
-                (lambda (process) (arch-upgrade--finish buffer item process)))
-          (arch-upgrade--refresh)
-          (condition-case err
-              (let ((arch--operation-callback arch-upgrade--callback)
-                    (name (arch-upgrade--item-name item)))
-                (if (member name arch-upgrade--aur-names)
-                    (pcase arch-aur-install-method
-                      ('abs
-                       (let ((arch--aur-operation 'upgrade))
-                         (funcall (or (arch-backend-abs-install-fn (arch--aur-backend))
-                                      (user-error "Backend does not support ABS")) name)))
-                      ('helper
-                       (funcall (or (arch-backend-aur-batch-fn (arch--aur-backend))
-                                    (user-error "Backend does not support AUR helper upgrades"))
-                                (list name) 'upgrade))
-                      (_ (user-error "Invalid AUR install method")))
-                  (funcall (or (arch-backend-upgrade-fn arch-upgrade--backend)
-                               (user-error "Backend does not support upgrades")) name)))
-            (error
-             (setq arch-upgrade--active nil)
-             (setq arch-upgrade--paused t)
-             (setf (arch-upgrade--item-state item) 'failed)
-             (setf (arch-upgrade--item-message item) (error-message-string err))
-             (arch-upgrade--refresh))))))))
+(defun arch-upgrade--cancel-step (plan step)
+  "Cancel active or queued worker process for STEP of `arch' PLAN."
+  (when-let* ((session (map-elt arch-upgrade--sessions (hitl-plan-id plan)))
+              (cb (plist-get session :active-callback)))
+    (setq arch--worker-queue
+          (seq-remove (lambda (operation) (eq (nth 4 operation) cb))
+                      arch--worker-queue))
+    (when-let* ((worker (plist-get session :worker))
+                ((buffer-live-p worker))
+                (process (get-buffer-process worker))
+                ((eq (process-get process 'arch-callback) cb))
+                ((process-live-p process)))
+      (interrupt-process process))
+    (when (eql (plist-get session :active-step-id) (hitl-plan-step-id step))
+      (setf (plist-get session :active-callback) nil
+            (plist-get session :active-step-id) nil))))
 
-(defun arch-upgrade-toggle-pause ()
-  "Toggle waiting before the next package; active work can finish."
-  (interactive)
-  (setq arch-upgrade--paused (not arch-upgrade--paused))
-  (arch-upgrade--refresh)
-  (arch-upgrade--step (current-buffer)))
+(defun arch-upgrade--recover-step (_plan step)
+  "Show worker output for failed STEP of an `arch' plan."
+  (let* ((target (hitl-plan-step-target step))
+         (arch-host (plist-get target :host))
+         (arch-default-backend (or (plist-get target :backend) arch-default-backend))
+         (worker (arch--worker-buffer)))
+    (if (buffer-live-p worker)
+        (display-buffer worker)
+      (user-error "Worker buffer no longer exists"))))
 
-(defun arch-upgrade-continue ()
-  "Continue pending packages after a pause or failure."
-  (interactive)
-  (when arch-upgrade--cancelled (user-error "Session cancelled; retry a package with R"))
-  (setq arch-upgrade--paused nil)
-  (arch-upgrade--refresh)
-  (arch-upgrade--step (current-buffer)))
+(hitl-plan-register-domain 'arch
+  :label "Arch System Packages"
+  :async-p t
+  :yield-delay 0.005
+  :concurrency 1
+  :resolve-target #'identity
+  :format-target #'arch-upgrade--format-target
+  :visit-target #'arch-upgrade--visit-target
+  :format-summary #'arch-upgrade--format-summary
+  :cancel-step #'arch-upgrade--cancel-step
+  :recover-step #'arch-upgrade--recover-step)
 
-(defun arch-upgrade-retry ()
-  "Retry the failed or cancelled package at point."
-  (interactive)
-  (when arch-upgrade--active (user-error "Wait for the active package to finish"))
-  (let ((item (seq-find (lambda (entry) (equal (arch-upgrade--item-name entry)
-                                               (tabulated-list-get-id)))
-                        arch-upgrade--entries)))
-    (unless (and item (memq (arch-upgrade--item-state item) '(failed cancelled)))
-      (user-error "Select a failed or cancelled package"))
-    (setf (arch-upgrade--item-state item) 'pending)
-    (setf (arch-upgrade--item-message item) "")
-    (setq arch-upgrade--cancelled nil)
-    (arch-upgrade-continue)))
+(hitl-plan-register-op 'arch 'upgrade
+  :key ?u
+  :label "upgrade system package"
+  :describe (lambda () "upgrade")
+  :apply (lambda () (arch-upgrade--dispatch-step 'upgrade)))
 
-(defun arch-upgrade-cancel ()
-  "Cancel pending work and interrupt this session's active worker."
-  (interactive)
-  (setq arch-upgrade--cancelled t)
-  (setq arch--worker-queue
-        (seq-remove (lambda (operation) (eq (nth 4 operation) arch-upgrade--callback))
-                    arch--worker-queue))
-  (seq-do (lambda (item)
-            (when (memq (arch-upgrade--item-state item) '(pending active))
-              (setf (arch-upgrade--item-state item) 'cancelled)))
-          arch-upgrade--entries)
-  (if-let* ((buffer (and (buffer-live-p arch-upgrade--worker) arch-upgrade--worker))
-            (process (get-buffer-process buffer))
-            ((eq (process-get process 'arch-callback) arch-upgrade--callback))
-            ((process-live-p process)))
-      (interrupt-process process)
-    (setq arch-upgrade--active nil))
-  (arch-upgrade--refresh))
+(hitl-plan-register-op 'arch 'abs-install
+  :key ?b
+  :label "AUR ABS build/upgrade"
+  :describe (lambda () "abs-install")
+  :apply (lambda () (arch-upgrade--dispatch-step 'abs-install)))
 
-(defun arch-upgrade-show-output ()
-  "Display this session's worker output."
-  (interactive)
-  (unless (buffer-live-p arch-upgrade--worker) (user-error "Worker buffer no longer exists"))
-  (display-buffer arch-upgrade--worker))
-
-(defun arch-upgrade--kill-query ()
-  "Ask before killing the progress buffer of an active session."
-  (if arch-upgrade--active
-      (when (yes-or-no-p "Cancel this package upgrade session? ")
-        (arch-upgrade-cancel)
-        t)
-    t))
-
-(defvar-keymap arch-upgrade-progress-mode-map
-  :parent tabulated-list-mode-map
-  "p" #'arch-upgrade-toggle-pause
-  "SPC" #'arch-upgrade-toggle-pause
-  "c" #'arch-upgrade-continue
-  "R" #'arch-upgrade-retry
-  "k" #'arch-upgrade-cancel
-  "RET" #'arch-upgrade-show-output
-  "q" #'quit-window)
-
-(define-derived-mode arch-upgrade-progress-mode tabulated-list-mode "Arch-Upgrade"
-  "Progress for serial upgrades; p pauses, c continues, R retries, k cancels."
-  (setq tabulated-list-format [("Package" 32 t) ("State" 12 t) ("Detail" 0 nil)])
-  (tabulated-list-init-header)
-  (add-hook 'kill-buffer-query-functions #'arch-upgrade--kill-query nil t))
+(defun arch-upgrade--active-host-plan (host)
+  "Return an active or paused-with-pending `arch' upgrade plan for HOST, if any."
+  (seq-find
+   (lambda (plan)
+     (and (eq (hitl-plan-domain plan) 'arch)
+          (equal (plist-get (hitl-plan-metadata plan) :host) host)
+          (or (hitl-plan-async-running-p plan)
+              (eq (hitl-plan-status plan) 'running))))
+   (map-values hitl-plan--store)))
 
 ;;;###autoload
 (defun arch-upgrade-packages (&optional packages)
   "Upgrade installed PACKAGES, defaulting to `arch-upgrade-packages-list'.
-Confirm once, then execute asynchronously with per-package progress.
-Return the progress buffer, or nil when confirmation is declined."
+Confirm once, then execute asynchronously in a `hitl-plan-mode' buffer.
+Return the review buffer, or nil when confirmation is declined."
   (interactive)
   (let* ((names (or (arch-upgrade--names (or packages arch-upgrade-packages-list))
                     (user-error "No upgrade packages configured")))
@@ -226,35 +216,51 @@ Return the progress buffer, or nil when confirmation is declined."
          (backend-name arch-default-backend)
          (aur-backend arch-aur-backend)
          (aur-method arch-aur-install-method)
-         (foreign (when-let* ((fn (arch-backend-foreign-fn backend))) (funcall fn)))
-         (buffer (get-buffer (arch--buffer-name "*arch-upgrade-progress*"))))
-    (when missing (user-error "Packages not installed on %s: %s" (or host "local") (string-join missing ", ")))
-    (when (and buffer
-               (with-current-buffer buffer
-                 (or arch-upgrade--active
-                     (and (not arch-upgrade--cancelled)
-                          (seq-some (lambda (item) (eq (arch-upgrade--item-state item) 'pending))
-                                    arch-upgrade--entries)))))
+         (foreign (when-let* ((fn (arch-backend-foreign-fn backend))) (funcall fn))))
+    (when missing
+      (user-error "Packages not installed on %s: %s" (or host "local") (string-join missing ", ")))
+    (when (arch-upgrade--active-host-plan host)
       (user-error "An upgrade session is already active for this host"))
     (when (yes-or-no-p (format "Upgrade %d packages on %s? " (length names) (or host "local")))
-      (setq buffer (get-buffer-create (arch--buffer-name "*arch-upgrade-progress*")))
-      (with-current-buffer buffer
-        (arch-upgrade-progress-mode)
-        (arch--set-buffer-context host backend-name)
-        (setq-local arch-aur-backend aur-backend)
-        (setq-local arch-aur-install-method aur-method)
-        (setq arch-upgrade--backend backend)
-        (setq arch-upgrade--entries (seq-map (lambda (name) (arch-upgrade--make-item :name name)) names))
-        (setq arch-upgrade--aur-names
+      (let* ((aur-names
               (seq-filter (lambda (name)
                             (or (map-elt foreign name)
                                 (seq-some (lambda (pkg) (and (equal (arch-pkg-name pkg) name)
-                                                             (arch-pkg-aur-p pkg))) installed))) names))
-        (setq arch-upgrade--worker (arch--worker-buffer))
-        (arch-upgrade--refresh))
-      (pop-to-buffer buffer)
-      (arch-upgrade--step buffer)
-      buffer)))
+                                                             (arch-pkg-aur-p pkg)))
+                                          installed)))
+                          names))
+             (targets (seq-map (lambda (name)
+                                 (list :name name
+                                       :host host
+                                       :backend backend-name
+                                       :aur (and (member name aur-names) t)))
+                               names))
+             (plan (hitl-plan-create
+                    :domain 'arch
+                    :description (format "Upgrade %d system packages on %s" (length names) (or host "local"))
+                    :targets targets
+                    :ops '(upgrade)
+                    :metadata (list :host host
+                                    :backend backend-name
+                                    :aur-backend aur-backend
+                                    :aur-method aur-method
+                                    :async t
+                                    :pause-on-error t)))
+             (worker (let ((arch-host host)
+                           (arch-default-backend backend-name))
+                       (arch--worker-buffer)))
+             (buf (hitl-plan-review plan nil)))
+        (setf (map-elt arch-upgrade--sessions (hitl-plan-id plan))
+              (list :worker worker :host host :backend backend-name
+                    :active-callback nil :active-step-id nil))
+        (if (bound-and-true-p arch-bury-progress-buffers)
+            (bury-buffer buf)
+          (pop-to-buffer buf))
+        (hitl-plan-execute-async
+         plan
+         :pause-on-error t
+         :on-finish (lambda (p) (map-delete arch-upgrade--sessions (hitl-plan-id p))))
+        buf))))
 
 ;;;###autoload
 (defun arch-upgrade-group (group)
@@ -262,7 +268,8 @@ Return the progress buffer, or nil when confirmation is declined."
   (interactive
    (list (intern (completing-read "Upgrade group: "
                                   (seq-map (lambda (entry) (symbol-name (car entry)))
-                                           arch-upgrade-package-groups) nil t))))
+                                           arch-upgrade-package-groups)
+                                  nil t))))
   (arch-upgrade-packages
    (or (cdr (assq group arch-upgrade-package-groups))
        (user-error "Unknown or empty package group: %s" group))))
