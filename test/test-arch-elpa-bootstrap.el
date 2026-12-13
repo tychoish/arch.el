@@ -1,0 +1,334 @@
+;;; test-arch-elpa-bootstrap.el --- Tests for arch-elpa-bootstrap -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; ERT unit tests for catalog registration, .elpaish-commit marker tracking,
+;; load-path synchronization, quickstart optimization advice deduplication,
+;; and stale package cleanup.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
+(require 'test-helper)
+(require 'arch-elpa-bootstrap)
+
+(ert-deftest arch-elpa-bootstrap-test-register-packages-and-groups ()
+  "Package and group registration respects install vs upgrade policies."
+  (let ((arch-elpa-packages-list nil)
+        (arch-elpa-upgrade-packages-list nil)
+        (arch-elpa-package-groups nil))
+    (arch-elpa-register-packages 'alpha '(beta alpha))
+    (should (equal arch-elpa-packages-list '(alpha beta)))
+    (should-not arch-elpa-upgrade-packages-list)
+
+    (arch-elpa-register-upgrade-packages 'gamma '(alpha gamma))
+    (should (equal arch-elpa-packages-list '(alpha beta gamma)))
+    (should (equal arch-elpa-upgrade-packages-list '(gamma alpha)))
+
+    (arch-elpa-register-groups
+     '((core . (delta alpha))
+       (install-extras . (epsilon))
+       (pinned :policy install :packages (zeta))))
+    (should (equal (arch-elpa-get-group-packages 'core) '(delta alpha)))
+    (should (equal (arch-elpa-get-group-packages 'install-extras) '(epsilon)))
+    (should (equal (arch-elpa-get-group-packages 'pinned) '(zeta)))
+    (should (memq 'delta arch-elpa-upgrade-packages-list))
+    (should-not (memq 'epsilon arch-elpa-upgrade-packages-list))
+    (should-not (memq 'zeta arch-elpa-upgrade-packages-list))
+    (should (memq 'epsilon arch-elpa-packages-list))
+    (should (memq 'zeta arch-elpa-packages-list))))
+
+(ert-deftest arch-elpa-bootstrap-test-commit-marker-persistence ()
+  "Write, read, match, and clear .elpaish-commit markers cleanly."
+  (let* ((tmp (make-temp-file "arch-elpa-commit-" t))
+         (pkg-dir (expand-file-name "demo-1.0" tmp))
+         (desc (package-desc-create :name 'demo :version '(1 0) :dir pkg-dir))
+         (package-alist `((demo ,desc)))
+         (arch-desc (package-desc-create
+                     :name 'demo :version '(1 0)
+                     :extras '((:commit . "abc123def456")))))
+    (unwind-protect
+        (progn
+          (make-directory pkg-dir t)
+          (should-not (arch-elpa--read-installed-commit 'demo))
+          (should (equal (arch-elpa--archive-commit arch-desc) "abc123def456"))
+
+          (arch-elpa--write-installed-commit desc "abc123def456" 'snapshot)
+          (let ((read-back (arch-elpa--read-installed-commit 'demo)))
+            (should (equal (plist-get read-back :commit) "abc123def456"))
+            (should (eq (plist-get read-back :stream) 'snapshot)))
+          (should (arch-elpa--commit-matches-p 'demo "abc123def456" 'snapshot))
+          (should-not (arch-elpa--commit-matches-p 'demo "abc123def456" 'stable))
+          (should-not (arch-elpa--commit-matches-p 'demo "deadbeef" 'snapshot))
+
+          ;; Legacy plain string marker format remains readable.
+          (with-temp-file (expand-file-name arch-elpa--commit-marker-file pkg-dir)
+            (insert (prin1-to-string "legacyhash123") "\n"))
+          (should (equal (plist-get (arch-elpa--read-installed-commit 'demo) :commit)
+                         "legacyhash123"))
+
+          ;; Writing nil or "uncommitted" removes the marker file.
+          (arch-elpa--write-installed-commit desc "uncommitted" 'snapshot)
+          (should-not (file-exists-p
+                       (expand-file-name arch-elpa--commit-marker-file pkg-dir))))
+      (delete-directory tmp t))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-advice-deduplication ()
+  "Ensuring quickstart advice removes legacy elpaish advice and does not duplicate."
+  (unwind-protect
+      (cl-letf (((symbol-function 'elpaish-install--package-quickstart-refresh-optimize)
+                 (lambda (orig &rest args) (apply orig args))))
+        (advice-add 'package-quickstart-refresh :around
+                    #'elpaish-install--package-quickstart-refresh-optimize)
+        (should (advice-member-p #'elpaish-install--package-quickstart-refresh-optimize
+                                 'package-quickstart-refresh))
+        (arch-elpa--ensure-quickstart-advice)
+        (arch-elpa--ensure-quickstart-advice)
+        (should-not (advice-member-p #'elpaish-install--package-quickstart-refresh-optimize
+                                     'package-quickstart-refresh))
+        (should (advice-member-p #'arch-elpa--package-quickstart-refresh-optimize
+                                 'package-quickstart-refresh))
+        (let ((matches 0))
+          (advice-mapc (lambda (sym _props)
+                         (when (eq sym #'arch-elpa--package-quickstart-refresh-optimize)
+                           (cl-incf matches)))
+                       'package-quickstart-refresh)
+          (should (= matches 1))))
+    (advice-remove 'package-quickstart-refresh
+                   #'elpaish-install--package-quickstart-refresh-optimize)
+    (advice-remove 'package-quickstart-refresh
+                   #'arch-elpa--package-quickstart-refresh-optimize)))
+
+(ert-deftest arch-elpa-bootstrap-test-optimize-and-flush-quickstart ()
+  "Quickstart optimizer strips boilerplate and flush respects pending state."
+  (let ((tmp (make-temp-file "arch-elpa-qs-" t)))
+    (unwind-protect
+        (let ((qs-file (expand-file-name "package-quickstart.el" tmp)))
+          (with-temp-file qs-file
+            (insert ";;; package-quickstart.el --- quickstart\n"
+                    ";; header\n"
+                    ";;; Code:\n\n"
+                    "(let* ((load-file-name \"/tmp/elpa/foo-1.0/foo-autoloads.el\")(load-true-file-name load-file-name))\n"
+                    "(add-to-list 'load-path (or (and load-file-name (directory-file-name (file-name-directory load-file-name))) (car load-path)))\n"
+                    "(autoload 'foo \"foo\" \"Docstring\" t)\n"
+                    "(register-definition-prefixes \"foo\" '(\"foo-\"))\n"
+                    "(provide 'foo-autoloads))\n"))
+          (arch-elpa-optimize-quickstart-file qs-file)
+          (with-temp-buffer
+            (insert-file-contents qs-file)
+            (let ((text (buffer-string)))
+              (should (string-match-p "(setq load-path" text))
+              (should (string-match-p "/tmp/elpa/foo-1.0" text))
+              (should-not (string-match-p "register-definition-prefixes" text))
+              (should-not (string-match-p "provide 'foo-autoloads" text))
+              (should (string-match-p "(autoload 'foo \"foo\" nil t)" text))))
+
+          (let ((refreshes 0)
+                (arch-elpa--quickstart-refresh-timer nil))
+            (cl-letf (((symbol-function 'arch-elpa-refresh-package-quickstart)
+                       (lambda (&rest _) (cl-incf refreshes) t)))
+              (arch-elpa-flush-package-quickstart)
+              (should (= refreshes 0))
+              (arch-elpa-flush-package-quickstart t)
+              (should (= refreshes 1)))))
+      (delete-directory tmp t))))
+
+(ert-deftest arch-elpa-bootstrap-test-clean-stale-packages-and-load-path ()
+  "Clean stale versions and prune older package directories from `load-path'."
+  (let* ((tmp (make-temp-file "arch-elpa-stale-" t))
+         (package-user-dir tmp)
+         (old-dir (expand-file-name "multipkg-1.0.0" tmp))
+         (new-dir (expand-file-name "multipkg-2.0.0" tmp))
+         (single-dir (expand-file-name "singlepkg-1.2" tmp))
+         (old-tar (expand-file-name "multipkg-1.0.0.tar" tmp))
+         (load-path (cons old-dir (copy-sequence load-path))))
+    (unwind-protect
+        (progn
+          (make-directory old-dir t)
+          (make-directory new-dir t)
+          (make-directory single-dir t)
+          (with-temp-file old-tar (insert "tar"))
+          (arch-elpa-sync-package-load-paths)
+          (should (member new-dir load-path))
+          (should-not (member old-dir load-path))
+          (let ((scheduled 0))
+            (cl-letf (((symbol-function 'arch-elpa-schedule-quickstart-refresh)
+                       (lambda (&rest _) (cl-incf scheduled))))
+              (should (= (arch-elpa-clean-stale-packages t) 1))
+              (should (= scheduled 1))
+              (should-not (file-directory-p old-dir))
+              (should-not (file-exists-p old-tar))
+              (should (file-directory-p new-dir))
+              (should (file-directory-p single-dir)))))
+      (delete-directory tmp t))))
+
+(ert-deftest arch-elpa-bootstrap-test-install-sync-async-and-fallback ()
+  "Sync and background async install honor `elpaish-bootstrap-packages' fallback."
+  (dlet ((arch-elpa-packages-list nil)
+         (elpaish-bootstrap-packages '(boot-a boot-b))
+         (arch-elpa-bootstrap-finished-functions nil)
+         (arch-elpa--active-cancel-handle nil))
+    (let ((installed nil)
+          (queue nil)
+          (displayed nil))
+    (cl-letf (((symbol-function 'package-initialize) #'ignore)
+              ((symbol-function 'package-refresh-contents) #'ignore)
+              ((symbol-function 'package-installed-p)
+               (lambda (pkg) (memq pkg installed)))
+              ((symbol-function 'package-install)
+               (lambda (pkg &rest _) (push pkg installed)))
+              ((symbol-function 'display-buffer)
+               (lambda (buf &rest _) (push (buffer-name buf) displayed)))
+              ((symbol-function 'run-at-time)
+               (lambda (_delay repeat fn &rest _)
+                 (unless repeat (setq queue (append queue (list fn))))
+                 'fake-timer))
+              ((symbol-function 'cancel-timer) #'ignore))
+      ;; Background :async t runs quietly without popping progress UI.
+      (let ((cb-res nil))
+        (arch-elpa-install-packages :async t
+                                    :callback (lambda (res) (setq cb-res res)))
+        (while queue (funcall (pop queue)))
+        (should (equal (sort (copy-sequence installed) #'string-lessp)
+                       '(boot-a boot-b)))
+        (should-not displayed)
+        (should-not (get-buffer arch-elpa--progress-buffer-name))
+        (should (= (length cb-res) 2)))
+      ;; Sync install when already installed does not fail and skips reinstall.
+      (setq installed '(boot-a))
+      (let ((res (arch-elpa-install-packages :sync t)))
+        (should (= (length res) 1))
+        (should (eq (plist-get (car res) :pkg) 'boot-b))
+        (should (eq (plist-get (car res) :status) :installed)))))))
+
+(ert-deftest arch-elpa-bootstrap-test-commit-skip-and-ops-upgrade ()
+  "`arch-elpa--process-package' and `arch-elpa-ops-upgrade' honor commit markers."
+  (let* ((tmp (make-temp-file "arch-elpa-ops-" t))
+         (pkg-dir (expand-file-name "pkg-c-1.0" tmp))
+         (inst-desc (package-desc-create :name 'pkg-c :version '(1 0) :dir pkg-dir))
+         (arch-desc (package-desc-create :name 'pkg-c :version '(2 0)
+                                         :extras '((:commit . "samehash123"))))
+         (package-alist `((pkg-c ,inst-desc)))
+         (package-archive-contents `((pkg-c ,arch-desc)))
+         (package-archives '(("elpaish" . "https://example.invalid/")))
+         (package-quickstart-file (expand-file-name "package-quickstart.el" tmp))
+         (arch-elpa-bootstrap-finished-functions nil)
+         (qs-refreshes 0)
+         (upgraded-calls 0))
+    (unwind-protect
+        (progn
+          (make-directory pkg-dir t)
+          (arch-elpa--write-installed-commit inst-desc "samehash123" nil)
+          (cl-letf (((symbol-function 'package-initialize) #'ignore)
+                    ((symbol-function 'package-refresh-contents) #'ignore)
+                    ((symbol-function 'arch-elpa-schedule-quickstart-refresh)
+                     (lambda (&rest _) (cl-incf qs-refreshes)))
+                    ((symbol-function 'package-installed-p) (lambda (p) (eq p 'pkg-c)))
+                    ((symbol-function 'package-upgrade)
+                     (lambda (_p) (cl-incf upgraded-calls))))
+            (should (arch-elpa--package-up-to-date-p 'pkg-c 'upgrade))
+            (let ((res (arch-elpa--process-package 'pkg-c 'upgrade nil)))
+              (should (eq (plist-get res :status) :up-to-date))
+              (should (= upgraded-calls 0)))
+            (let ((ops-res (arch-elpa-ops-upgrade :all t)))
+              (should (equal (plist-get ops-res :status) "ok"))
+              (should (= (length (plist-get ops-res :upgraded)) 0))
+              (should (= qs-refreshes 0)))
+            ;; Different archive commit triggers upgrade.
+            (setf (package-desc-extras arch-desc) '((:commit . "newhash456")))
+            (should-not (arch-elpa--package-up-to-date-p 'pkg-c 'upgrade))
+            (let ((ops-res (arch-elpa-ops-upgrade :packages '("pkg-c"))))
+              (should (equal (plist-get ops-res :status) "ok"))
+              (should (= upgraded-calls 1))
+              (should (= qs-refreshes 1))
+              (should (= (length (plist-get ops-res :upgraded)) 1)))))
+      (delete-directory tmp t))))
+
+(ert-deftest arch-elpa-bootstrap-test-upgrade-group-and-progress-mode ()
+  "Interactive group upgrade renders `*Arch ELPA Progress*' and honors bury setting."
+  (dlet ((arch-elpa-packages-list '(pkg-u1 pkg-u2))
+         (arch-elpa-upgrade-packages-list '(pkg-u1 pkg-u2))
+         (arch-elpa-package-groups '((core . (pkg-u1 pkg-u2))))
+         (arch-elpa-bootstrap-finished-functions nil)
+         (arch-elpa--active-cancel-handle nil)
+         (arch-bury-progress-buffers t)
+         (package-archives '(("gnu" . "https://elpa.gnu.org/packages/")))
+         (package-archive-contents '((dummy))))
+    (let ((displayed nil)
+          (buried nil)
+          (queue nil)
+          (finished nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'package-initialize) #'ignore)
+                  ((symbol-function 'package-refresh-contents) #'ignore)
+                  ((symbol-function 'arch-elpa-clean-stale-packages) (lambda (&rest _) 0))
+                  ((symbol-function 'display-buffer)
+                   (lambda (buf &rest _) (push (buffer-name buf) displayed)))
+                  ((symbol-function 'bury-buffer)
+                   (lambda (buf &rest _) (push (buffer-name buf) buried)))
+                  ((symbol-function 'run-at-time)
+                   (lambda (_delay repeat fn &rest _)
+                     (unless repeat (setq queue (append queue (list fn))))
+                     'fake-timer))
+                  ((symbol-function 'cancel-timer) #'ignore)
+                  ((symbol-function 'arch-elpa--package-up-to-date-p)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'arch-elpa--process-package)
+                   (lambda (pkg &rest _)
+                     (list :pkg pkg :status :upgraded :from "1.0" :to "2.0"))))
+          (arch-elpa-upgrade-group 'core)
+          (should-not displayed)
+          (should (member arch-elpa--progress-buffer-name buried))
+          (with-current-buffer arch-elpa--progress-buffer-name
+            (should (derived-mode-p 'arch-elpa-progress-mode))
+            (should (string-match-p "pkg-u1" (buffer-string))))
+          ;; First step refreshes, then packages run one per tick.
+          (while queue (funcall (pop queue)))
+          (with-current-buffer arch-elpa--progress-buffer-name
+            (should (string-match-p "Arch ELPA package upgrade \\[Completed\\]"
+                                    (buffer-string)))
+            (should (string-match-p "\\[x\\] pkg-u1: 2.0" (buffer-string)))
+            (should (string-match-p "\\[x\\] pkg-u2: 2.0" (buffer-string))))
+          ;; Also verify non-buried display when arch-bury-progress-buffers is nil.
+          (setq arch-bury-progress-buffers nil
+                displayed nil
+                buried nil)
+          (arch-elpa-upgrade-packages '(pkg-u1) :sync t
+                                      :callback (lambda (res) (setq finished res)))
+          (should (member arch-elpa--progress-buffer-name displayed))
+          (should (= (length finished) 1)))
+      (when-let* ((buf (get-buffer arch-elpa--progress-buffer-name)))
+        (with-current-buffer buf
+          (setq-local kill-buffer-query-functions nil))
+        (kill-buffer buf))))))
+
+(ert-deftest arch-elpa-bootstrap-test-local-install-guards ()
+  "Local source builds signal clear `user-error' without elpaish, and succeed when loaded."
+  (cl-letf (((symbol-function 'elpaish-build-source-artifact) nil)
+            ((symbol-function 'elpaish-resolve-recipe) nil)
+            ((symbol-function 'elpaish-build-package) nil))
+    (fmakunbound 'elpaish-build-source-artifact)
+    (fmakunbound 'elpaish-resolve-recipe)
+    (fmakunbound 'elpaish-build-package)
+    (should-error (arch-elpa-install-local "/tmp/some-repo") :type 'user-error)
+    (should-error (arch-elpa-install-local-packages 'all :sync t) :type 'user-error))
+  (let* ((installed-artifact nil)
+         (desc (package-desc-create :name 'localpkg :version '(1 0) :dir "/tmp/localpkg-1.0")))
+    (cl-letf (((symbol-function 'elpaish-build-source-artifact)
+               (lambda (repo &rest _args)
+                 (list :artifact (expand-file-name "localpkg-1.0.el" repo)
+                       :recipe 'mock-recipe
+                       :clean-hash "hash123"
+                       :name "localpkg")))
+              ((symbol-function 'arch-elpa--install-built-artifact)
+               (lambda (pkg artifact &rest _)
+                 (setq installed-artifact (list pkg artifact))
+                 (list :status :installed :pkg pkg :desc desc))))
+      (let ((res (arch-elpa-install-local "/tmp/mock-repo")))
+        (should (eq res desc))
+        (should (equal installed-artifact
+                       '(localpkg "/tmp/mock-repo/localpkg-1.0.el")))))))
+
+(provide 'test-arch-elpa-bootstrap)
+;;; test-arch-elpa-bootstrap.el ends here
