@@ -34,6 +34,8 @@
 (autoload 'arch-upgrade-packages "arch-upgrade" nil t)
 (autoload 'arch-upgrade-group "arch-upgrade" nil t)
 (autoload 'arch-register-upgrade-package "arch-upgrade")
+(autoload 'arch-updates "arch-updates" nil t)
+(autoload 'arch-updates-refresh-async "arch-updates")
 (autoload 'arch-elpa-list "arch-elpa" nil t)
 (autoload 'arch-elpa-install-packages "arch-elpa-bootstrap" nil t)
 (autoload 'arch-elpa-upgrade-packages "arch-elpa-bootstrap" nil t)
@@ -46,6 +48,7 @@
 (autoload 'arch-daemons-pacman-restarts "arch-daemons")
 (autoload 'arch-daemons-debian-restarts "arch-daemons")
 (autoload 'arch-daemons-restart-affected "arch-daemons" nil t)
+(autoload 'arch-maintain-system "arch-updates" nil t)
 (autoload 'arch-mcp-start "arch-mcp" nil t)
 
 ;;; Backend protocol
@@ -564,6 +567,33 @@ If REQUIRE-SUCCESS is non-nil, return nil when the command exits non-zero."
         (unless (and require-success (not (and (integerp exit) (zerop exit))))
           (buffer-string))))))
 
+(defun arch--run-async (args callback &optional directory)
+  "Run ARGS asynchronously on `arch-host' (or DIRECTORY).
+Calls CALLBACK with (EXIT-CODE STDOUT) when the process finishes."
+  (let* ((target (arch--target-directory directory))
+         (default-directory (if (file-directory-p target) target
+                              (file-name-directory (directory-file-name target))))
+         (buf (generate-new-buffer " *arch-async*"))
+         (proc (make-process
+                :name "arch-async"
+                :buffer buf
+                :command (append '("env" "LC_ALL=C") args)
+                :file-handler t
+                :connection-type 'pipe
+                :noquery t
+                :sentinel
+                (lambda (p _event)
+                  (when (memq (process-status p) '(exit signal))
+                    (let ((code (process-exit-status p))
+                          (out (if (buffer-live-p buf)
+                                   (with-current-buffer buf (buffer-string))
+                                 "")))
+                      (when (buffer-live-p buf)
+                        (kill-buffer buf))
+                      (funcall callback code out)))))))
+    (set-process-query-on-exit-flag proc nil)
+    proc))
+
 ;;; Install & output buffer mode
 
 (defun arch-install-recompile-disabled ()
@@ -920,20 +950,39 @@ and build-percentage output), and auto-scrolling displaying windows."
      (seq-map (lambda (name) (cons name t))))
    '(hash-table :test equal)))
 
+(defun arch--parse-upgrade-lines (output)
+  "Parse `checkupdates' / `pacman -Qu' / `yay -Qua' OUTPUT into plists.
+Each plist has `:name', `:current', `:available', and `:ignored'."
+  (let (items)
+    (dolist (line (split-string (or output "") "\n" t))
+      (when (string-match
+             "\\`\\([^[:space:]]+\\)[[:space:]]+\\([^[:space:]]+\\)[[:space:]]+->[[:space:]]+\\([^[:space:]]+\\)\\(.*\\)\\'"
+             line)
+        (let ((name (match-string 1 line))
+              (cur (match-string 2 line))
+              (avail (match-string 3 line))
+              (tail (match-string 4 line)))
+          (push (list :name name
+                      :current cur
+                      :available avail
+                      :ignored (string-match-p "\\[ignored\\]" (or tail "")))
+                items))))
+    (nreverse items)))
+
 (defun arch--upgradeable-packages ()
   "Return hash table of package names with available upgrades.
 Parses `pacman -Qu' output, which has the form \"name old -> new\".
 Lines not matching this format (warnings, blank lines) are skipped."
-  (map-into
-   (thread-last (split-string (concat (arch--run-sync (list "pacman" "--query" "--upgrades"))
-                           "\n"
-                           (when (let ((default-directory (arch--target-directory)))
-                                   (if arch-host (executable-find "yay" t)
-                                     (executable-find "yay")))
-                             (arch--run-sync (list "yay" "--query" "--upgrades" "--aur") t))) "\n" t)
-     (seq-filter (lambda (line) (string-match-p "^[^ ]+ [^ ]+ -> " line)))
-     (seq-map (lambda (line) (cons (car (split-string line " " t)) t))))
-   '(hash-table :test equal)))
+  (let ((output (concat (arch--run-sync (list "pacman" "--query" "--upgrades"))
+                        "\n"
+                        (when (let ((default-directory (arch--target-directory)))
+                                (if arch-host (executable-find "yay" t)
+                                  (executable-find "yay")))
+                          (arch--run-sync (list "yay" "--query" "--upgrades" "--aur") t)))))
+    (map-into
+     (seq-map (lambda (entry) (cons (plist-get entry :name) t))
+              (arch--parse-upgrade-lines output))
+     '(hash-table :test equal))))
 
 ;;; Pacman backend implementation
 
@@ -2331,9 +2380,11 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
     ("G"  "Upgrade package group"       arch-upgrade-group)
     ("xf" "Force sync (-Syy)"           arch-sync-force)
     ("p"  "Upgrade installed (-Su)"     arch-upgrade-system)
+    ("U"  "Pending system updates"       arch-updates)
     ("u"  "Full system upgrade"          arch-upgrade-all)
     ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)
-    ("d"  "Daemons dashboard"            arch-daemons)]
+    ("d"  "Daemons dashboard"            arch-daemons)
+    ("m"  "Maintain system"              arch-maintain-system)]
    ["ELPA"
     ("el" "List ELPA packages"           arch-elpa-list)
     ("ep" "Install bootstrap packages"   arch-elpa-install-packages)

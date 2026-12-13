@@ -96,14 +96,41 @@
                 (or (arch--run-sync (list "dpkg-query" "--listfiles" name) t) "") "\n" t)
                (seq-filter (lambda (file) (string-prefix-p "/" file)))))
 
+(defun arch-debian--parse-dist-upgrade (output &optional packages held-names)
+  "Parse `apt-get --simulate dist-upgrade' OUTPUT into update plists.
+PACKAGES is an optional list of installed `arch-pkg' structs for multiarch
+normalization; HELD-NAMES is a list of held package names."
+  (let* ((lines (split-string (or output "") "\n" t))
+         (raw
+          (delq nil
+                (mapcar
+                 (lambda (line)
+                   (when (string-match
+                          "\\`Inst \\([^ ]+\\) \\[\\([^]]+\\)\\] (\\([^ )]+\\)\\(?: \\([^)]+\\)\\)?)"
+                          line)
+                     (let* ((name (match-string 1 line))
+                            (cur (match-string 2 line))
+                            (avail (match-string 3 line)))
+                       (list :name name
+                             :current cur
+                             :available avail
+                             :repo "apt"
+                             :ignored (and (member name held-names) t)))))
+                 lines))))
+    (if (and raw packages)
+        (let* ((names (mapcar (lambda (r) (plist-get r :name)) raw))
+               (norm (arch-debian--normalize-names packages names)))
+          (cl-mapcar (lambda (rec n) (plist-put (copy-sequence rec) :name n))
+                     raw norm))
+      raw)))
+
 (defun arch-debian--upgradeable ()
   "Return installed packages updated by a simulated full apt upgrade."
   (map-into
-   (thread-last (split-string (arch-debian--query "apt-get" "--simulate" "dist-upgrade") "\n" t)
-     (seq-filter (lambda (line) (string-match-p "\\`Inst [^ ]+ \\[" line)))
-     (seq-map (lambda (line) (cadr (split-string line " " t))))
-     (arch-debian--normalize-names (arch-debian--list))
-     (seq-map (lambda (name) (cons name t))))
+   (seq-map (lambda (rec) (cons (plist-get rec :name) t))
+            (arch-debian--parse-dist-upgrade
+             (arch-debian--query "apt-get" "--simulate" "dist-upgrade")
+             (arch-debian--list)))
    '(hash-table :test equal)))
 
 (defun arch-debian--normalize-names (packages names)
