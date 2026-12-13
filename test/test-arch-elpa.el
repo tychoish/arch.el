@@ -10,6 +10,13 @@
 
 (require 'ert)
 (require 'cl-lib)
+(eval-and-compile
+  (add-to-list 'load-path
+               (file-name-directory
+                (or load-file-name
+                    (bound-and-true-p byte-compile-current-file)
+                    buffer-file-name))))
+(require 'test-helper)
 (require 'arch-elpa)
 
 (defmacro arch-elpa-test--with-package-state (installed available &rest body)
@@ -349,7 +356,6 @@
 
 (ert-deftest arch-elpa-test-list-menu-keys-unique ()
   "arch-elpa-list-menu has no duplicate or prefix-conflicting keys."
-  (require 'test-helper)
   (let ((keys (transient-test/collect-keys 'arch-elpa-list-menu)))
     (should keys)
     (should-not (transient-test/duplicate-keys keys))

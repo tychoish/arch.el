@@ -10,6 +10,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'map)
+(add-to-list 'load-path (file-name-directory (or load-file-name buffer-file-name)))
 (require 'test-helper)
 (require 'arch-daemons)
 (require 'arch-daemons-config)
