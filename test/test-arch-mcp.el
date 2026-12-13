@@ -12,6 +12,12 @@
 (require 'map)
 (require 'arch-mcp)
 
+(ert-deftest arch-mcp-test-provider ()
+  "The provider contributes the Arch service."
+  (let ((mcpkit-registry nil))
+    (should (equal (arch-mcp-provider) '(arch)))
+    (should (mcpkit-get-service 'arch))))
+
 (defun arch-mcp-test--call (tool &optional args)
   "Invoke MCP TOOL on service `arch' with ARGS and return the result."
   (let* ((svc (mcpkit-get-service 'arch))

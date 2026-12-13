@@ -401,6 +401,15 @@ otherwise listen on PORT or `arch-mcp-port'."
     (mcpkit-start-service 'arch :port (or port arch-mcp-port)
                           :on-collision 'namespace)))
 
+;;;###autoload
+(defun arch-mcp-provider ()
+  "Register and return the Arch MCP service name."
+  (unless (mcpkit-get-service 'arch)
+    (mcpkit-register-service arch-mcp-service))
+  '(arch))
+
+;;;###autoload (add-hook 'mcpkit-provider-functions #'arch-mcp-provider)
+
 (provide 'arch-mcp)
 
 ;; Local Variables:

@@ -344,7 +344,9 @@ Invoke =M-x arch-dispatch= to view all top-level operations in an ergonomic popu
 :CUSTOM_ID: arch-mcp-service
 :END:
 
-Requiring ~arch-mcp~ registers the =arch= MCP service with ~mcpkit~ (included in ~mcpkit-service-modules~; start standalone or merge via =M-x arch-mcp-start=):
+Package activation contributes the =arch= service to MCPKit through its
+provider autoload.  Run ~mcpkit-init-services~ or ~mcpkit-refresh-providers~
+to attach it to the shared listener, or use =M-x arch-mcp-start= explicitly:
 - ~arch_elpa_upgrade~: Upgrade or reinstall ELPA packages (=elpaish_upgrade= redirects here via ~mcpkit-tool-aliases~).
 - ~arch_elpa_install~: Install configured bootstrap or named ELPA packages.
 - ~arch_elpa_list~ / ~arch_elpa_package_info~: Inspect ELPA catalog entries, versions, dependencies, and =.elpaish-commit= tracking state.
