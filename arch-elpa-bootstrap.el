@@ -27,8 +27,11 @@
 (declare-function arch-elpa-show-info "arch-elpa" (pkg-name))
 (declare-function elpaish--local-repo-path "elpaish" (recipe))
 
+(declare-function package--build-compatibility-table "package" ())
 (declare-function package--description-file "package" (dir))
+(declare-function package--download-one-archive "package" (archive file &optional async))
 (declare-function package--reload-previously-loaded "package" (pkg-desc &optional warn))
+(declare-function package--update-downloads-in-progress "package" (entry))
 (declare-function package-quickstart-refresh "package" ())
 (declare-function package-read-all-archive-contents "package" ())
 (declare-function package-upgrade "package" (name))
@@ -62,6 +65,7 @@
 (defvar elpaish-sign-packages)
 (defvar elpaish--last-build-error)
 (defvar package-archive-priorities)
+(defvar package--downloads-in-progress)
 (defvar package-quickstart-file)
 (defvar package-user-dir)
 (defvar sprite-max-count)
@@ -112,7 +116,7 @@ When nil, derives the worker limit from `elpaish-parallel-jobs' capped by
                  (integer :tag "Worker count"))
   :group 'arch-elpa-bootstrap)
 
-(defcustom arch-elpa-yield-delay 0.005
+(defcustom arch-elpa-yield-delay 0.1
   "Delay in seconds between package steps when yielding to the event loop."
   :type 'number
   :group 'arch-elpa-bootstrap)
@@ -1345,7 +1349,7 @@ when complete and returns a cancellation handle function."
              (total (length queue))
              (idx 0)
              (results nil)
-             (step-delay (or delay arch-elpa-yield-delay 0.005))
+             (step-delay (or delay arch-elpa-yield-delay 0.1))
              (timer nil)
              (cancelled nil)
              (step-fn nil)
@@ -1389,59 +1393,7 @@ when complete and returns a cancellation handle function."
     (when (functionp handle)
       (ignore-errors (funcall handle :cancel)))))
 
-;;; Interactive Progress Mode & Renderer
-
-(defun arch-elpa--icon-string (marker)
-  "Return propertized MARKER with a visual icon display property."
-  (let ((icon (pcase marker
-                ("[x]" "✓ ")
-                ("[!]" "✗ ")
-                ("[...]" "⏳ ")
-                ("[ ]" "○ ")
-                ("[-]" "⊘ ")
-                (_ nil))))
-    (if icon
-        (propertize marker 'display icon)
-      marker)))
-
-(defun arch-elpa--archives-summary (&optional initial-times refresh-state active-archive)
-  "Format string summarizing configured `package-archives'.
-INITIAL-TIMES maps archive names to pre-refresh timestamps.  REFRESH-STATE
-is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
-  (if (and (boundp 'package-archives) package-archives)
-      (let ((lines nil))
-        (dolist (archive package-archives)
-          (let* ((name (car archive))
-                 (archive-dir (and (boundp 'package-user-dir)
-                                   (stringp package-user-dir)
-                                   (expand-file-name (format "archives/%s" name)
-                                                     package-user-dir)))
-                 (content-file (and archive-dir
-                                    (expand-file-name "archive-contents" archive-dir)))
-                 (cur-mtime (when (and content-file (file-exists-p content-file))
-                              (format-time-string "%Y-%m-%d %H:%M"
-                                                  (file-attribute-modification-time
-                                                   (file-attributes content-file)))))
-                 (old-mtime (or (cdr (assoc name initial-times)) cur-mtime "not updated"))
-                 (new-mtime (or cur-mtime "not updated"))
-                 (is-active (equal active-archive name))
-                 (marker (cond
-                          (is-active "[...]")
-                          ((string= refresh-state "[-]") "[-]")
-                          ((string= refresh-state "[x]") "[x]")
-                          ((string= refresh-state "[...]") "[ ]")
-                          (t "[ ]")))
-                 (icon (arch-elpa--icon-string marker))
-                 (text (cond
-                        (is-active
-                         (format "  %s %-10s Downloading archive: %s" icon name name))
-                        ((string= refresh-state "[-]")
-                         (format "  %s %-10s %s" icon name old-mtime))
-                        (t
-                         (format "  %s %-10s %s -> %s" icon name old-mtime new-mtime)))))
-            (push text lines)))
-        (concat "Package Archives:\n" (mapconcat #'identity (nreverse lines) "\n") "\n"))
-    ""))
+;;; Interactive Progress Mode & Helpers
 
 (defun arch-elpa--insert-version-link (pkg ver)
   "Insert VER as a Dired button for PKG if installed directory exists."
@@ -1486,31 +1438,35 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
    ((consp reject-val) (format "%s" (cdr reject-val)))
    (t (format "%S" reject-val))))
 
-(defun arch-elpa--capture-archive-times ()
-  "Capture current archive modification timestamps for progress display."
-  (when (and (boundp 'package-archives) package-archives)
-    (seq-map
-     (lambda (archive)
-       (let* ((name (car archive))
-              (archive-dir (and (boundp 'package-user-dir)
-                                (stringp package-user-dir)
-                                (expand-file-name (format "archives/%s" name)
-                                                  package-user-dir)))
-              (content-file (and archive-dir
-                                 (expand-file-name "archive-contents" archive-dir)))
-              (mtime (when (and content-file (file-exists-p content-file))
-                       (format-time-string "%Y-%m-%d %H:%M"
-                                           (file-attribute-modification-time
-                                            (file-attributes content-file))))))
-         (cons name (or mtime "not updated"))))
-     package-archives)))
-
 ;;; `hitl-plan' Domain & Drivers for ELPA Lifecycle
+
+(defun arch-elpa--archive-mtime (name)
+  "Return formatted modification time of archive NAME's local contents, or nil."
+  (when (and name (boundp 'package-user-dir) (stringp package-user-dir))
+    (let ((content-file (expand-file-name
+                         (format "archives/%s/archive-contents" name)
+                         package-user-dir)))
+      (when (file-exists-p content-file)
+        (format-time-string "%Y-%m-%d %H:%M"
+                            (file-attribute-modification-time
+                             (file-attributes content-file)))))))
 
 (defun arch-elpa--plan-format-target (target)
   "Return (SOURCE . LABEL) columns for an `arch-elpa' `hitl-plan' TARGET."
   (pcase (plist-get target :kind)
-    ('refresh (cons "archives" "Refresh package archive contents"))
+    ('refresh
+     (if-let* ((name (plist-get target :archive)))
+         (let* ((from (plist-get target :from-mtime))
+                (to (plist-get target :to-mtime))
+                (ver-str (cond
+                          ((and from to (not (equal from to)))
+                           (format "%s -> %s" from to))
+                          (to (format "%s" to))
+                          (from (format "%s" from))
+                          (t (plist-get target :url)))))
+           (cons "archive"
+                 (if ver-str (format "%s (%s)" name ver-str) (format "%s" name))))
+       (cons "archive" "Refresh package archive contents")))
     ('quickstart (cons "quickstart" "Refresh package quickstart and clean stale packages"))
     (_
      (let* ((pkg (plist-get target :pkg))
@@ -1549,24 +1505,13 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
 (defun arch-elpa--plan-format-summary (plan)
   "Return extra summary lines for `arch-elpa' PLAN."
   (let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
-         (lines nil))
-    (when session
-      (let* ((initial (plist-get session :initial-archives))
-             (refresh-state (or (plist-get session :refresh-state) "[-]"))
-             (active-arch (plist-get session :active-archive))
-             (sprite-times (plist-get session :sprite-times)))
-        (when initial
-          (let ((arch-summary (arch-elpa--archives-summary initial refresh-state active-arch)))
-            (dolist (line (split-string arch-summary "\n" t))
-              (unless (string= line "Package Archives:")
-                (push (cons "Archive" (string-trim line)) lines)))))
-        (when (and (hash-table-p sprite-times) (> (hash-table-count sprite-times) 0))
-          (let ((parts (seq-map (lambda (k)
-                                  (format "%s: %s" k
-                                          (arch-elpa--format-duration (map-elt sprite-times k))))
-                                (sort (map-keys sprite-times) #'string<))))
-            (push (cons "Sprites" (string-join parts ", ")) lines)))))
-    (nreverse lines)))
+         (sprite-times (and session (plist-get session :sprite-times))))
+    (when (and (hash-table-p sprite-times) (> (hash-table-count sprite-times) 0))
+      (let ((parts (seq-map (lambda (k)
+                              (format "%s: %s" k
+                                      (arch-elpa--format-duration (map-elt sprite-times k))))
+                            (sort (map-keys sprite-times) #'string<))))
+        (list (cons "Sprites" (string-join parts ", ")))))))
 
 (defun arch-elpa--plan-session (plan)
   "Return or initialize the runtime session plist for `arch-elpa' PLAN."
@@ -1575,6 +1520,7 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
                            :stream 'snapshot
                            :results nil
                            :active-builds (make-hash-table :test #'equal)
+                           :active-downloads (make-hash-table :test #'equal)
                            :sprite-times (make-hash-table :test #'equal)
                            :leased-targets nil
                            :idle-targets nil
@@ -1622,13 +1568,59 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
             (setf (plist-get session :leased-targets) leased
                   (plist-get session :idle-targets) idle)))))))
 
+(defvar arch-elpa--download-callbacks (make-hash-table :test #'equal)
+  "Map of active `(ARCHIVE . FILE)' download entries to completion callbacks.")
+
+(defun arch-elpa--on-download-progress (entry)
+  "Invoke and remove the registered completion callback for downloaded ENTRY."
+  (when-let* ((cb (map-elt arch-elpa--download-callbacks entry)))
+    (map-delete arch-elpa--download-callbacks entry)
+    (when (zerop (hash-table-count arch-elpa--download-callbacks))
+      (advice-remove 'package--update-downloads-in-progress
+                     #'arch-elpa--on-download-progress))
+    (funcall cb)))
+
+(defun arch-elpa--ensure-keyring ()
+  "Ensure `package-user-dir' exists and import default ELPA keyring."
+  (unless (file-exists-p package-user-dir)
+    (make-directory package-user-dir t))
+  (let ((default-keyring (expand-file-name "package-keyring.gpg" data-directory)))
+    (when (and (package-check-signature) (file-exists-p default-keyring))
+      (ignore-errors (package-import-keyring default-keyring)))))
+
+(defun arch-elpa--plan-refresh-package-targets (plan)
+  "Update `:to' on pending package steps in PLAN from `package-archive-contents'."
+  (dolist (step (hitl-plan-steps plan))
+    (when (eq (hitl-plan-step-status step) 'pending)
+      (let* ((target (hitl-plan-step-target step))
+             (pkg (plist-get target :pkg)))
+        (when pkg
+          (when-let* ((ver (arch-elpa--archive-version pkg)))
+            (setf (hitl-plan-step-target step)
+                  (plist-put (copy-sequence target) :to ver))))))))
+
+(defun arch-elpa--plan-finish-archive-step (plan step name)
+  "Record updated mtime for archive NAME on STEP and refresh targets in PLAN."
+  (let ((new-mtime (arch-elpa--archive-mtime name)))
+    (when new-mtime
+      (setf (hitl-plan-step-target step)
+            (plist-put (copy-sequence (hitl-plan-step-target step))
+                       :to-mtime new-mtime)))
+    (arch-elpa--plan-refresh-package-targets plan)
+    new-mtime))
+
 (defun arch-elpa--plan-op-refresh ()
   "Execute `refresh-archives' operation for current `hitl-plan' step."
   (let* ((plan hitl-plan-current-plan)
+         (step hitl-plan-current-step)
+         (step-id (hitl-plan-step-id step))
          (target hitl-plan-current-target)
          (session (arch-elpa--plan-session plan))
          (refresh (plist-get target :refresh))
          (action (or (plist-get session :action) 'upgrade))
+         (sync (plist-get session :sync))
+         (name (plist-get target :archive))
+         (url (plist-get target :url))
          (package-archives (or (plist-get session :captured-archives) package-archives))
          (package-archive-priorities (or (plist-get session :captured-priorities)
                                          (and (boundp 'package-archive-priorities)
@@ -1637,26 +1629,75 @@ is the stage marker and ACTIVE-ARCHIVE names the archive being fetched."
                 (bound-and-true-p package-archive-contents))
       (package-initialize))
     (if (not refresh)
-        (progn
-          (setf (plist-get session :refresh-state) "[-]")
-          (hitl-plan-skip "skipped"))
-      (setf (plist-get session :refresh-state) "[...]")
-      (let ((advice
-             (lambda (original archive file &rest args)
-               (when (equal file "archive-contents")
-                 (setf (plist-get session :active-archive) (car archive))
-                 (hitl-plan--refresh-ui-safe plan))
-               (unwind-protect
-                   (apply original archive file args)
-                 (setf (plist-get session :active-archive) nil)
-                 (hitl-plan--refresh-ui-safe plan)))))
-        (advice-add 'package--download-one-archive :around advice)
-        (unwind-protect
-            (let ((inhibit-quit t) (quit-flag nil))
-              (package-refresh-contents))
-          (advice-remove 'package--download-one-archive advice)))
-      (setf (plist-get session :refresh-state) "[x]")
-      t)))
+        (hitl-plan-skip "skipped")
+      (arch-elpa--ensure-keyring)
+      (let ((archive (or (and name (assoc name package-archives))
+                         (and name url (cons name url)))))
+        (cond
+         ((null archive)
+          (let ((inhibit-quit t) (quit-flag nil))
+            (package-refresh-contents))
+          (arch-elpa--plan-refresh-package-targets plan)
+          t)
+         (sync
+          (let ((inhibit-quit t) (quit-flag nil))
+            (package--download-one-archive archive "archive-contents" nil)
+            (package-read-all-archive-contents)
+            (package--build-compatibility-table))
+          (arch-elpa--plan-finish-archive-step plan step name)
+          t)
+         (t
+          (let* ((target-entry (cons archive "archive-contents"))
+                 (active-downloads (or (plist-get session :active-downloads)
+                                       (let ((tbl (make-hash-table :test #'equal)))
+                                         (setf (plist-get session :active-downloads) tbl)
+                                         tbl)))
+                 (in-dispatch t)
+                 (completed-sync nil)
+                 (cleanup (lambda ()
+                            (map-delete active-downloads step-id)
+                            (map-delete arch-elpa--download-callbacks target-entry)
+                            (when (zerop (hash-table-count arch-elpa--download-callbacks))
+                              (advice-remove 'package--update-downloads-in-progress
+                                             #'arch-elpa--on-download-progress)))))
+            (setf (map-elt active-downloads step-id) target-entry)
+            (setf (map-elt arch-elpa--download-callbacks target-entry)
+                  (lambda ()
+                    (map-delete active-downloads step-id)
+                    (if in-dispatch
+                        (setq completed-sync t)
+                      (when (and (eq (hitl-plan-step-status step) 'active)
+                                 (hitl-plan--active-p plan))
+                        (let ((package-archives
+                               (or (plist-get session :captured-archives)
+                                   package-archives))
+                              (package-archive-priorities
+                               (or (plist-get session :captured-priorities)
+                                   package-archive-priorities)))
+                          (when package--downloads-in-progress
+                            (ignore-errors
+                              (package-read-all-archive-contents)
+                              (package--build-compatibility-table)))
+                          (let ((new-mtime (arch-elpa--plan-finish-archive-step plan step name)))
+                            (hitl-plan-complete-step
+                             plan step-id 'done
+                             (or new-mtime "updated"))))))))
+            (advice-add 'package--update-downloads-in-progress
+                        :after #'arch-elpa--on-download-progress)
+            (condition-case err
+                (package--download-one-archive archive "archive-contents" t)
+              (error
+               (setq in-dispatch nil)
+               (funcall cleanup)
+               (signal (car err) (cdr err))))
+            (setq in-dispatch nil)
+            (if (and (not completed-sync)
+                     (boundp 'package--downloads-in-progress)
+                     (member target-entry package--downloads-in-progress))
+                (hitl-plan-async (format "downloading %s" name))
+              (funcall cleanup)
+              (arch-elpa--plan-finish-archive-step plan step name)
+              t))))))))
 
 (defun arch-elpa--plan-op-package (action)
   "Execute package ACTION for the current step.
@@ -1871,20 +1912,30 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
     (if changed t (hitl-plan-skip "no changes"))))
 
 (defun arch-elpa--plan-cancel-step (plan step)
-  "Cancel in-flight sprite build for STEP of `arch-elpa' PLAN."
+  "Cancel in-flight sprite build or archive download for STEP of `arch-elpa' PLAN."
   (when-let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
-              (active-builds (plist-get session :active-builds))
-              (step-id (hitl-plan-step-id step))
-              (info (map-elt active-builds step-id)))
-    (map-delete active-builds step-id)
-    (when-let* ((fut (plist-get info :future))
-                ((fboundp 'sprite-future-cancel)))
-      (sprite-future-cancel fut :user-cancel))
-    (when-let* ((tgt (plist-get info :target))
-                ((member tgt (plist-get session :leased-targets)))
-                ((not (member tgt (plist-get session :idle-targets)))))
-      (setf (plist-get session :idle-targets)
-            (cons tgt (plist-get session :idle-targets))))))
+              (step-id (hitl-plan-step-id step)))
+    (when-let* ((active-downloads (plist-get session :active-downloads))
+                (entry (map-elt active-downloads step-id)))
+      (map-delete active-downloads step-id)
+      (map-delete arch-elpa--download-callbacks entry)
+      (when (zerop (hash-table-count arch-elpa--download-callbacks))
+        (advice-remove 'package--update-downloads-in-progress
+                       #'arch-elpa--on-download-progress))
+      (when (boundp 'package--downloads-in-progress)
+        (setq package--downloads-in-progress
+              (remove entry package--downloads-in-progress))))
+    (when-let* ((active-builds (plist-get session :active-builds))
+                (info (map-elt active-builds step-id)))
+      (map-delete active-builds step-id)
+      (when-let* ((fut (plist-get info :future))
+                  ((fboundp 'sprite-future-cancel)))
+        (sprite-future-cancel fut :user-cancel))
+      (when-let* ((tgt (plist-get info :target))
+                  ((member tgt (plist-get session :leased-targets)))
+                  ((not (member tgt (plist-get session :idle-targets)))))
+        (setf (plist-get session :idle-targets)
+              (cons tgt (plist-get session :idle-targets)))))))
 
 (defun arch-elpa--plan-recover-step (plan step)
   "Mark failed STEP of `arch-elpa' PLAN for forced reinstall and reset it."
@@ -1966,6 +2017,17 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
          (cur-workers (if (eq act 'repo-install)
                           (arch-elpa--resolve-local-workers workers)
                         1))
+         (refresh-targets
+          (when (and refresh (boundp 'package-archives) package-archives)
+            (seq-map (lambda (archive)
+                       (let ((name (car archive))
+                             (url (cdr archive)))
+                         (list :kind 'refresh
+                               :archive name
+                               :url url
+                               :from-mtime (arch-elpa--archive-mtime name)
+                               :refresh t)))
+                     package-archives)))
          (pkg-targets
           (seq-map (lambda (pkg)
                      (list :pkg pkg
@@ -1976,8 +2038,8 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
          (plan (hitl-plan-create
                 :domain 'arch-elpa
                 :description (format "ELPA %s (%d packages)" act (length pkgs))
-                :targets (list (list :kind 'refresh :refresh (and refresh t)))
-                :ops '(refresh-archives)
+                :targets (or refresh-targets pkg-targets)
+                :ops (list (if refresh-targets 'refresh-archives act))
                 :metadata (list :async (not sync)
                                 :yield-delay cur-delay
                                 :concurrency cur-workers
@@ -1992,10 +2054,9 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
                         :captured-archives (copy-alist package-archives)
                         :captured-priorities (and (boundp 'package-archive-priorities)
                                                   (copy-alist package-archive-priorities))
-                        :initial-archives (arch-elpa--capture-archive-times)
-                        :refresh-state (if refresh "[ ]" "[-]")
                         :results nil
                         :active-builds (make-hash-table :test #'equal)
+                        :active-downloads (make-hash-table :test #'equal)
                         :sprite-times (make-hash-table :test #'equal)
                         :leased-targets nil
                         :idle-targets nil
@@ -2008,7 +2069,8 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
                         (setq arch-elpa--active-plan nil
                               arch-elpa--active-cancel-handle nil)))))
     (setf (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)) session)
-    (hitl-plan-add-op plan act pkg-targets)
+    (when refresh-targets
+      (hitl-plan-add-op plan act pkg-targets))
     (hitl-plan-add-op plan 'quickstart-refresh (list (list :kind 'quickstart)))
     (setq buf (hitl-plan-review plan nil))
     (arch-elpa--display-progress-buffer buf)
