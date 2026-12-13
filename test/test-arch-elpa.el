@@ -211,5 +211,36 @@
               (should (string-match-p "zero-dependents: true" str))))
           (kill-buffer buf))))))
 
+(ert-deftest arch-elpa-test-show-info-displays-commit-and-catalog-metadata ()
+  "arch-elpa-show-info displays .elpaish-commit and catalog registration info."
+  (let* ((tmp (make-temp-file "arch-elpa-info-" t))
+         (pkg-dir (expand-file-name "sample-1.2.3" tmp))
+         (pkg-desc (arch-elpa-test--desc "1.2.3" "elpaish" "Sample pkg" nil pkg-dir))
+         (installed `((sample . (,pkg-desc))))
+         (arch-elpa-packages-list '(sample))
+         (arch-elpa-upgrade-packages-list '(sample))
+         (arch-elpa-package-groups '((core . (sample)))))
+    (unwind-protect
+        (progn
+          (make-directory pkg-dir t)
+          (arch-elpa--write-installed-commit pkg-desc "deadbeef999" 'snapshot)
+          (let ((package-user-dir tmp))
+            (arch-elpa-test--with-package-state installed nil
+              (arch-depgraph-clear 'elpa)
+              (let ((pkg (arch-elpa--pkg-for-name 'sample)))
+                (should (arch-elpa--filter-tracked-p pkg))
+                (should (arch-elpa--filter-commit-tracked-p pkg)))
+              (arch-elpa-show-info 'sample)
+              (let ((buf (get-buffer "*arch-elpa-info<sample>*")))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (let ((str (buffer-string)))
+                        (should (string-match-p "commit: deadbeef999" str))
+                        (should (string-match-p "commit-stream: snapshot" str))
+                        (should (string-match-p "catalog: upgrade" str))
+                        (should (string-match-p "groups: core" str))))
+                  (when (buffer-live-p buf) (kill-buffer buf)))))))
+      (delete-directory tmp t))))
+
 (provide 'arch-elpa-test)
 ;;; arch-elpa-test.el ends here

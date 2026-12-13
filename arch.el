@@ -34,6 +34,14 @@
 (autoload 'arch-upgrade-packages "arch-upgrade" nil t)
 (autoload 'arch-upgrade-group "arch-upgrade" nil t)
 (autoload 'arch-register-upgrade-package "arch-upgrade")
+(autoload 'arch-elpa-list "arch-elpa" nil t)
+(autoload 'arch-elpa-install-packages "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-upgrade-packages "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-upgrade-group "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-install-local "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-refresh-package-quickstart "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-clean-stale-packages "arch-elpa-bootstrap" nil t)
+(autoload 'arch-elpa-progress-mode "arch-elpa-bootstrap" nil t)
 
 ;;; Backend protocol
 
@@ -2318,7 +2326,13 @@ Rebuilds without pulling; use `arch-list-abs-install' to update source first."
     ("xf" "Force sync (-Syy)"           arch-sync-force)
     ("p"  "Upgrade installed (-Su)"     arch-upgrade-system)
     ("u"  "Full system upgrade"          arch-upgrade-all)
-    ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)]])
+    ("xa" "Full upgrade (pacman, AUR skipped)" arch-upgrade-all-yay)]
+   ["ELPA"
+    ("el" "List ELPA packages"           arch-elpa-list)
+    ("ep" "Install bootstrap packages"   arch-elpa-install-packages)
+    ("eu" "Upgrade ELPA packages"        arch-elpa-upgrade-packages)
+    ("eg" "Upgrade ELPA group"           arch-elpa-upgrade-group)
+    ("ec" "Clean stale ELPA packages"    arch-elpa-clean-stale-packages)]])
 
 ;;; Top-level commands
 
