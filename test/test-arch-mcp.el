@@ -37,6 +37,8 @@
                            "arch_elpa_upgrade"
                            "arch_list_packages"
                            "arch_package_info")))
+    (should (equal (cdr (assoc "elpaish_upgrade" mcpkit-tool-aliases))
+                   "arch__arch_elpa_upgrade"))
     (should (equal (mcpkit-resolve-tool-name "elpaish_upgrade" svcs)
                    "arch__arch_elpa_upgrade"))
     (should (equal (mcpkit-resolve-tool-name "elpaish__elpaish_upgrade" svcs)
@@ -131,11 +133,12 @@
             (should (eq (plist-get dry :dry_run) t))
             (should (= (plist-get dry :stale_count) 1))
             (should (file-directory-p old-dir)))
-          (let ((clean (arch-mcp-test--call 'arch_elpa_clean_stale '(:dry_run :json-false))))
-            (should (eq (plist-get clean :dry_run) :json-false))
-            (should (= (plist-get clean :deleted_count) 1))
-            (should-not (file-directory-p old-dir))
-            (should (file-directory-p new-dir))))
+          (cl-letf (((symbol-function 'native-comp-available-p) (lambda () nil)))
+            (let ((clean (arch-mcp-test--call 'arch_elpa_clean_stale '(:dry_run :json-false))))
+              (should (eq (plist-get clean :dry_run) :json-false))
+              (should (= (plist-get clean :deleted_count) 1))
+              (should-not (file-directory-p old-dir))
+              (should (file-directory-p new-dir)))))
       (delete-directory tmp t))))
 
 (ert-deftest arch-mcp-test-os-list-and-package-info ()

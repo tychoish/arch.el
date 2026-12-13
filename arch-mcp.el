@@ -167,7 +167,6 @@ DEPGRAPH is used when present to include dependency counts."
                                :async (:type "boolean" :description "Run asynchronously and return immediately")
                                :pool_size (:type "integer" :description "Worker pool size for async (default 4)"))
                   :required [])
-  :aliases '("elpaish_upgrade")
   (arch-mcp--with-headless-prompts
     (let ((packages (arch-mcp--list (plist-get args :packages))))
       (arch-elpa-ops-upgrade :packages packages
@@ -176,6 +175,8 @@ DEPGRAPH is used when present to include dependency counts."
                              :reinstall (arch-mcp--true args :reinstall)
                              :async (arch-mcp--true args :async)
                              :pool-size (plist-get args :pool_size)))))
+
+(mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade")
 
 (mcpkit-register-tool 'arch_elpa_install 'arch
   :description "Install missing Emacs ELPA packages via arch-elpa-bootstrap. Pass packages to install specific names, or omit to install configured bootstrap packages."
