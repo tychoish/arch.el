@@ -684,18 +684,19 @@ boilerplate."
          (file-attribute-modification-time (file-attributes elc))
          (file-attribute-modification-time (file-attributes package-quickstart-file)))
         (and (file-directory-p package-user-dir)
-             (let ((quickstart-mtime
-                    (file-attribute-modification-time (file-attributes elc))))
-               (seq-some
-                (lambda (pkg-dir)
-                  (and (file-directory-p pkg-dir)
-                       (fboundp 'package--description-file)
-                       (file-exists-p
-                        (expand-file-name (package--description-file pkg-dir) pkg-dir))
-                       (time-less-p
-                        quickstart-mtime
-                        (file-attribute-modification-time (file-attributes pkg-dir)))))
-                (directory-files package-user-dir t "\\`[^.]" t)))))))
+             (or (file-newer-than-file-p package-user-dir package-quickstart-file)
+                 (let ((quickstart-mtime
+                        (file-attribute-modification-time (file-attributes elc))))
+                   (seq-some
+                    (lambda (pkg-dir)
+                      (and (file-directory-p pkg-dir)
+                           (fboundp 'package--description-file)
+                           (file-exists-p
+                            (expand-file-name (package--description-file pkg-dir) pkg-dir))
+                           (time-less-p
+                            quickstart-mtime
+                            (file-attribute-modification-time (file-attributes pkg-dir)))))
+                    (directory-files package-user-dir t "\\`[^.]" t))))))))
 
 ;;;###autoload
 (defun arch-elpa-refresh-package-quickstart (&optional force)

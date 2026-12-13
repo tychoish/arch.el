@@ -134,6 +134,35 @@
               (should (= refreshes 1)))))
       (delete-directory tmp t))))
 
+(defmacro arch-elpa-bootstrap-test--with-fresh-quickstart (&rest body)
+  "Run BODY with a fresh quickstart .el/.elc pair and an older package dir."
+  (declare (indent 0))
+  `(let* ((tmp (make-temp-file "arch-elpa-qs-fresh-" t))
+          (package-user-dir (expand-file-name "elpa" tmp))
+          (package-quickstart-file (expand-file-name "package-quickstart.el" tmp))
+          (elc (concat (file-name-sans-extension package-quickstart-file) ".elc")))
+     (unwind-protect
+         (progn
+           (make-directory package-user-dir t)
+           (set-file-times package-user-dir (seconds-to-time 100))
+           (with-temp-file package-quickstart-file (insert ";; qs\n"))
+           (set-file-times package-quickstart-file (seconds-to-time 200))
+           (with-temp-file elc (insert ";; elc\n"))
+           (set-file-times elc (seconds-to-time 300))
+           ,@body)
+       (delete-directory tmp t))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-fresh-baseline ()
+  "A quickstart newer than the package directory is not stale."
+  (arch-elpa-bootstrap-test--with-fresh-quickstart
+    (should-not (arch-elpa-package-quickstart-stale-p))))
+
+(ert-deftest arch-elpa-bootstrap-test-quickstart-stale-after-package-removal ()
+  "A package directory newer than the quickstart (e.g. a removal) is stale."
+  (arch-elpa-bootstrap-test--with-fresh-quickstart
+    (set-file-times package-user-dir (seconds-to-time 400))
+    (should (arch-elpa-package-quickstart-stale-p))))
+
 (ert-deftest arch-elpa-bootstrap-test-clean-stale-packages-and-load-path ()
   "Clean stale versions and prune older package directories from `load-path'."
   (let* ((tmp (make-temp-file "arch-elpa-stale-" t))
