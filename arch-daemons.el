@@ -18,6 +18,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'dbus)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -33,6 +34,21 @@
 
 (autoload 'arch-daemons-config-annotate-entries "arch-daemons-config")
 (declare-function journalctl--run "journalctl-mode" (opts &optional chunk))
+(declare-function systemctl--list-units "systemctl" (manager patterns))
+(declare-function systemctl--bus-for-manager "systemctl" (manager))
+(declare-function systemctl-start "systemctl" (unit &optional manager async))
+(declare-function systemctl-stop "systemctl" (unit &optional manager async))
+(declare-function systemctl-restart "systemctl" (unit &optional manager if-running async))
+(declare-function systemctl-reload "systemctl" (unit &optional manager async))
+(declare-function systemctl-reload-or-restart "systemctl" (unit &optional manager if-running async))
+(declare-function systemctl-enable "systemctl" (unit &optional manager runtime async))
+(declare-function systemctl-disable "systemctl" (unit &optional manager runtime async))
+(declare-function systemctl-mask "systemctl" (unit &optional manager runtime async))
+(declare-function systemctl-unmask "systemctl" (unit &optional manager runtime async))
+(declare-function systemctl-daemon-reload "systemctl" (&optional manager))
+(declare-function systemctl-power-menu "systemctl" ())
+(declare-function systemctl-status "systemctl-status" (unit &optional manager))
+(declare-function systemctl-ui "systemctl-ui" (&optional manager))
 (declare-function arch-debian--files "arch-debian" (name))
 (declare-function sprite-resolve-list "sprite-daemon")
 (declare-function sprite--running-p "sprite-daemon" (name))
@@ -61,7 +77,12 @@
   enable-fn
   disable-fn
   logs-fn
-  inspect-fn)
+  inspect-fn
+  reload-fn
+  reload-or-restart-fn
+  mask-fn
+  unmask-fn
+  status-fn)
 
 (cl-defstruct (arch-daemons-item
                (:constructor arch-daemons-item--make))
@@ -109,6 +130,16 @@
 (defcustom arch-daemons-hidden-states nil
   "List of daemon states (e.g. `inactive', `failed') hidden in the UI."
   :type '(repeat symbol)
+  :group 'arch-daemons)
+
+(defcustom arch-daemons-systemd-backend 'auto
+  "Backend used for systemd unit listing and control operations.
+When `auto', uses `systemctl.el' over D-Bus on local hosts when
+available and falls back to the `systemctl' CLI otherwise.
+`systemctl-el' forces `systemctl.el'; `cli' forces shell commands."
+  :type '(choice (const :tag "Auto (systemctl.el when local)" auto)
+                 (const :tag "systemctl.el (D-Bus)" systemctl-el)
+                 (const :tag "systemctl CLI" cli))
   :group 'arch-daemons)
 
 (defcustom arch-daemons-systemd-show-only nil
@@ -244,6 +275,45 @@ and :unit-file-state."
         (pop-to-buffer buf)
         buf))))
 
+(defconst arch-daemons--systemd-unit-patterns
+  '("*.service" "*.timer" "*.socket")
+  "Unit glob patterns queried via `systemctl--list-units'.")
+
+(defconst arch-daemons--systemctl-action-alist
+  '((start . systemctl-start)
+    (stop . systemctl-stop)
+    (restart . systemctl-restart)
+    (reload . systemctl-reload)
+    (reload-or-restart . systemctl-reload-or-restart)
+    (enable . systemctl-enable)
+    (disable . systemctl-disable)
+    (mask . systemctl-mask)
+    (unmask . systemctl-unmask))
+  "Mapping from systemd action symbols to `systemctl.el' functions.")
+
+(defun arch-daemons--systemd-manager (provider-sym)
+  "Return `systemctl' manager symbol (`user' or `system') for PROVIDER-SYM."
+  (pcase provider-sym
+    ('systemd-user 'user)
+    ('systemd-system 'system)
+    (_ (error "Unknown systemd provider: %S" provider-sym))))
+
+(defun arch-daemons--use-systemctl-el-p ()
+  "Return non-nil when `systemctl.el' should be used for `arch-host'."
+  (and (not (eq arch-daemons-systemd-backend 'cli))
+       (not (file-remote-p (arch--target-directory)))
+       (or (eq arch-daemons-systemd-backend 'systemctl-el)
+           (featurep 'dbusbind))
+       (or (featurep 'systemctl)
+           (require 'systemctl nil t))))
+
+(defun arch-daemons--systemd-status-symbol (active)
+  "Map systemd ACTIVE state string to an `arch-daemons-item' status symbol."
+  (cond
+   ((string-equal active "active") 'active)
+   ((string-equal active "failed") 'failed)
+   (t 'inactive)))
+
 (defun arch-daemons--parse-systemd-line (line provider-sym)
   "Parse a single systemctl list-units LINE into an `arch-daemons-item'.
 PROVIDER-SYM is `systemd-user' or `systemd-system'."
@@ -257,10 +327,7 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
                (active (nth 2 parts))
                (sub (nth 3 parts))
                (desc (string-join (nthcdr 4 parts) " "))
-               (status (cond
-                        ((string-equal active "active") 'active)
-                        ((string-equal active "failed") 'failed)
-                        (t 'inactive)))
+               (status (arch-daemons--systemd-status-symbol active))
                (details (format "%s (%s/%s) %s" sub load active desc)))
           (arch-daemons-item--make
            :id (format "%s:%s" provider-sym unit)
@@ -280,49 +347,186 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
                   (arch-daemons--parse-systemd-line line provider-sym))
                 (split-string output "\n" t))))
 
+(defun arch-daemons--systemctl-unit-to-item (unit-alist provider-sym)
+  "Convert `systemctl.el' UNIT-ALIST into an `arch-daemons-item'.
+PROVIDER-SYM is `systemd-user' or `systemd-system'."
+  (let* ((unit (alist-get 'unit unit-alist))
+         (active (or (alist-get 'active-state unit-alist) "inactive"))
+         (sub (or (alist-get 'active-substate unit-alist) "-"))
+         (desc (or (alist-get 'description unit-alist) ""))
+         (dbus-path (alist-get 'dbus-path unit-alist))
+         (status (arch-daemons--systemd-status-symbol active))
+         (details (string-trim (format "%s (loaded/%s) %s" sub active desc))))
+    (arch-daemons-item--make
+     :id (format "%s:%s" provider-sym unit)
+     :name unit
+     :provider provider-sym
+     :status status
+     :details details
+     :config-status 'untracked
+     :raw-data (list :name unit :load "loaded" :active active
+                     :sub sub :desc desc :dbus-path dbus-path))))
+
+(defun arch-daemons--systemd-unavailable-item (provider-sym &optional reason)
+  "Return a fallback unavailable `arch-daemons-item' for PROVIDER-SYM.
+REASON overrides the default missing-executable details string."
+  (arch-daemons-item--make
+   :id (format "%s:unavailable" provider-sym)
+   :name (symbol-name provider-sym)
+   :provider provider-sym
+   :status 'inactive
+   :details (or reason "systemctl executable not found")
+   :config-status 'untracked))
+
+(defun arch-daemons--systemd-list-cli (provider-sym)
+  "Fetch systemd units for PROVIDER-SYM via the `systemctl' CLI."
+  (if (not (arch-daemons--executable-find "systemctl"))
+      (list (arch-daemons--systemd-unavailable-item provider-sym))
+    (let* ((base (if (eq provider-sym 'systemd-user)
+                     '("systemctl" "--user")
+                   '("systemctl")))
+           (output (arch-daemons--run-command
+                    (append base '("list-units"
+                                   "--type=service,timer,socket" "--all"
+                                   "--no-legend" "--no-pager")))))
+      (arch-daemons--parse-systemd-units output provider-sym))))
+
+(defun arch-daemons--systemd-list (provider-sym)
+  "Fetch systemd units for PROVIDER-SYM via `systemctl.el' or CLI fallback."
+  (let ((items
+         (if (arch-daemons--use-systemctl-el-p)
+             (condition-case err
+                 (let* ((manager (arch-daemons--systemd-manager provider-sym))
+                        (units (systemctl--list-units
+                                manager arch-daemons--systemd-unit-patterns)))
+                   (mapcar (lambda (u)
+                             (arch-daemons--systemctl-unit-to-item u provider-sym))
+                           units))
+               (dbus-error
+                (if (eq arch-daemons-systemd-backend 'auto)
+                    (arch-daemons--systemd-list-cli provider-sym)
+                  (list (arch-daemons--systemd-unavailable-item
+                         provider-sym (error-message-string err))))))
+           (arch-daemons--systemd-list-cli provider-sym))))
+    (if (and (eq provider-sym 'systemd-system)
+             (functionp arch-daemons-systemd-show-matching-fn))
+        (seq-filter (lambda (item)
+                      (or (string-suffix-p ":unavailable" (arch-daemons-item-id item))
+                          (funcall arch-daemons-systemd-show-matching-fn
+                                   (arch-daemons-item-name item))))
+                    items)
+      items)))
+
+(defun arch-daemons--systemd-action (provider-sym action id)
+  "Execute systemd ACTION symbol on unit ID for PROVIDER-SYM.
+Uses `systemctl.el' D-Bus methods when active, or `systemctl' CLI."
+  (let* ((unit (arch-daemons--id-target id))
+         (manager (arch-daemons--systemd-manager provider-sym))
+         (fn (alist-get action arch-daemons--systemctl-action-alist)))
+    (if (and (arch-daemons--use-systemctl-el-p) fn (fboundp fn))
+        (pcase action
+          ((or 'restart 'reload-or-restart 'enable 'disable 'mask 'unmask)
+           (funcall fn unit manager nil nil))
+          (_
+           (funcall fn unit manager nil)))
+      (let ((prefix (if (eq provider-sym 'systemd-user)
+                        '("systemctl" "--user")
+                      '("sudo" "systemctl"))))
+        (arch-daemons--run-command
+         (append prefix (list (symbol-name action) unit)))))))
+
+(defun arch-daemons--systemd-status (provider-sym id)
+  "Show detailed status for systemd unit ID on PROVIDER-SYM."
+  (let ((unit (arch-daemons--id-target id))
+        (manager (arch-daemons--systemd-manager provider-sym)))
+    (if (and (arch-daemons--use-systemctl-el-p)
+             (or (featurep 'systemctl-status)
+                 (require 'systemctl-status nil t))
+             (fboundp 'systemctl-status))
+        (systemctl-status unit manager)
+      (unless (arch-daemons--executable-find "systemctl")
+        (user-error "Systemctl executable not found"))
+      (let* ((default-directory (arch--target-directory))
+             (buf (get-buffer-create
+                   (arch--buffer-name
+                    (format "*systemctl (%s): %s*" manager unit))))
+             (args (append (when (eq provider-sym 'systemd-user)
+                             '("--user"))
+                           (list "status" "-l" "--no-pager" "--" unit))))
+        (with-current-buffer buf
+          (special-mode)
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (apply #'process-file "systemctl" nil t nil args)
+            (goto-char (point-min))))
+        (pop-to-buffer buf)
+        buf))))
+
+(defun arch-daemons--systemd-inspect (provider-sym id)
+  "Inspect systemd unit ID on PROVIDER-SYM.
+Uses `systemctl-status' when `systemctl.el' is active, or journal logs."
+  (if (and (arch-daemons--use-systemctl-el-p)
+           (or (featurep 'systemctl-status)
+               (require 'systemctl-status nil t))
+           (fboundp 'systemctl-status))
+      (systemctl-status (arch-daemons--id-target id)
+                        (arch-daemons--systemd-manager provider-sym))
+    (arch-daemons--show-journalctl
+     (format (if (eq provider-sym 'systemd-user)
+                 "--user-unit=%s"
+               "--unit=%s")
+             (arch-daemons--id-target id)))))
+
 ;;; Provider Implementations
 
 ;; 1. systemd-user
 (defun arch-daemons-systemd-user-list ()
   "Fetch user systemd services, timers, and sockets."
-  (if (not (arch-daemons--executable-find "systemctl"))
-      (list (arch-daemons-item--make
-             :id "systemd-user:unavailable"
-             :name "systemd-user"
-             :provider 'systemd-user
-             :status 'inactive
-             :details "systemctl executable not found"
-             :config-status 'untracked))
-    (let ((output (arch-daemons--run-command
-                   '("systemctl" "--user" "list-units"
-                     "--type=service,timer,socket" "--all"
-                     "--no-legend" "--no-pager"))))
-      (arch-daemons--parse-systemd-units output 'systemd-user))))
+  (arch-daemons--systemd-list 'systemd-user))
 
 (defun arch-daemons-systemd-user-start (id)
   "Start user systemd unit ID."
-  (arch-daemons--run-command
-   (list "systemctl" "--user" "start" (arch-daemons--id-target id))))
+  (arch-daemons--systemd-action 'systemd-user 'start id))
 
 (defun arch-daemons-systemd-user-stop (id)
   "Stop user systemd unit ID."
-  (arch-daemons--run-command
-   (list "systemctl" "--user" "stop" (arch-daemons--id-target id))))
+  (arch-daemons--systemd-action 'systemd-user 'stop id))
 
 (defun arch-daemons-systemd-user-restart (id)
   "Restart user systemd unit ID."
-  (arch-daemons--run-command
-   (list "systemctl" "--user" "restart" (arch-daemons--id-target id))))
+  (arch-daemons--systemd-action 'systemd-user 'restart id))
+
+(defun arch-daemons-systemd-user-reload (id)
+  "Reload user systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-user 'reload id))
+
+(defun arch-daemons-systemd-user-reload-or-restart (id)
+  "Reload or restart user systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-user 'reload-or-restart id))
 
 (defun arch-daemons-systemd-user-enable (id)
   "Enable user systemd unit ID."
-  (arch-daemons--run-command
-   (list "systemctl" "--user" "enable" (arch-daemons--id-target id))))
+  (arch-daemons--systemd-action 'systemd-user 'enable id))
 
 (defun arch-daemons-systemd-user-disable (id)
   "Disable user systemd unit ID."
-  (arch-daemons--run-command
-   (list "systemctl" "--user" "disable" (arch-daemons--id-target id))))
+  (arch-daemons--systemd-action 'systemd-user 'disable id))
+
+(defun arch-daemons-systemd-user-mask (id)
+  "Mask user systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-user 'mask id))
+
+(defun arch-daemons-systemd-user-unmask (id)
+  "Unmask user systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-user 'unmask id))
+
+(defun arch-daemons-systemd-user-status (id)
+  "Show detailed status for user systemd unit ID."
+  (arch-daemons--systemd-status 'systemd-user id))
+
+(defun arch-daemons-systemd-user-inspect (id)
+  "Inspect user systemd unit ID."
+  (arch-daemons--systemd-inspect 'systemd-user id))
 
 (defun arch-daemons-systemd-user-logs (id)
   "View logs for user systemd unit ID."
@@ -332,50 +536,51 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
 ;; 2. systemd-system
 (defun arch-daemons-systemd-system-list ()
   "Fetch system systemd services filtered by inclusion predicate."
-  (if (not (arch-daemons--executable-find "systemctl"))
-      (list (arch-daemons-item--make
-             :id "systemd-system:unavailable"
-             :name "systemd-system"
-             :provider 'systemd-system
-             :status 'inactive
-             :details "systemctl executable not found"
-             :config-status 'untracked))
-    (let* ((output (arch-daemons--run-command
-                    '("systemctl" "list-units"
-                      "--type=service,timer,socket" "--all"
-                      "--no-legend" "--no-pager")))
-           (all-items (arch-daemons--parse-systemd-units output 'systemd-system)))
-      (if (functionp arch-daemons-systemd-show-matching-fn)
-          (seq-filter (lambda (item)
-                        (funcall arch-daemons-systemd-show-matching-fn
-                                 (arch-daemons-item-name item)))
-                      all-items)
-        all-items))))
+  (arch-daemons--systemd-list 'systemd-system))
 
 (defun arch-daemons-systemd-system-start (id)
-  "Start system systemd unit ID with sudo."
-  (arch-daemons--run-command
-   (list "sudo" "systemctl" "start" (arch-daemons--id-target id))))
+  "Start system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'start id))
 
 (defun arch-daemons-systemd-system-stop (id)
-  "Stop system systemd unit ID with sudo."
-  (arch-daemons--run-command
-   (list "sudo" "systemctl" "stop" (arch-daemons--id-target id))))
+  "Stop system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'stop id))
 
 (defun arch-daemons-systemd-system-restart (id)
-  "Restart system systemd unit ID with sudo."
-  (arch-daemons--run-command
-   (list "sudo" "systemctl" "restart" (arch-daemons--id-target id))))
+  "Restart system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'restart id))
+
+(defun arch-daemons-systemd-system-reload (id)
+  "Reload system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'reload id))
+
+(defun arch-daemons-systemd-system-reload-or-restart (id)
+  "Reload or restart system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'reload-or-restart id))
 
 (defun arch-daemons-systemd-system-enable (id)
-  "Enable system systemd unit ID with sudo."
-  (arch-daemons--run-command
-   (list "sudo" "systemctl" "enable" (arch-daemons--id-target id))))
+  "Enable system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'enable id))
 
 (defun arch-daemons-systemd-system-disable (id)
-  "Disable system systemd unit ID with sudo."
-  (arch-daemons--run-command
-   (list "sudo" "systemctl" "disable" (arch-daemons--id-target id))))
+  "Disable system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'disable id))
+
+(defun arch-daemons-systemd-system-mask (id)
+  "Mask system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'mask id))
+
+(defun arch-daemons-systemd-system-unmask (id)
+  "Unmask system systemd unit ID."
+  (arch-daemons--systemd-action 'systemd-system 'unmask id))
+
+(defun arch-daemons-systemd-system-status (id)
+  "Show detailed status for system systemd unit ID."
+  (arch-daemons--systemd-status 'systemd-system id))
+
+(defun arch-daemons-systemd-system-inspect (id)
+  "Inspect system systemd unit ID."
+  (arch-daemons--systemd-inspect 'systemd-system id))
 
 (defun arch-daemons-systemd-system-logs (id)
   "View logs for system systemd unit ID."
@@ -597,7 +802,12 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
     :enable-fn #'arch-daemons-systemd-user-enable
     :disable-fn #'arch-daemons-systemd-user-disable
     :logs-fn #'arch-daemons-systemd-user-logs
-    :inspect-fn #'arch-daemons-systemd-user-logs))
+    :inspect-fn #'arch-daemons-systemd-user-inspect
+    :reload-fn #'arch-daemons-systemd-user-reload
+    :reload-or-restart-fn #'arch-daemons-systemd-user-reload-or-restart
+    :mask-fn #'arch-daemons-systemd-user-mask
+    :unmask-fn #'arch-daemons-systemd-user-unmask
+    :status-fn #'arch-daemons-systemd-user-status))
   (arch-daemons-register-provider
    (arch-daemons-provider--make
     :name 'systemd-system
@@ -609,7 +819,12 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
     :enable-fn #'arch-daemons-systemd-system-enable
     :disable-fn #'arch-daemons-systemd-system-disable
     :logs-fn #'arch-daemons-systemd-system-logs
-    :inspect-fn #'arch-daemons-systemd-system-logs))
+    :inspect-fn #'arch-daemons-systemd-system-inspect
+    :reload-fn #'arch-daemons-systemd-system-reload
+    :reload-or-restart-fn #'arch-daemons-systemd-system-reload-or-restart
+    :mask-fn #'arch-daemons-systemd-system-mask
+    :unmask-fn #'arch-daemons-systemd-system-unmask
+    :status-fn #'arch-daemons-systemd-system-status))
   (arch-daemons-register-provider
    (arch-daemons-provider--make
     :name 'sprite
@@ -742,8 +957,43 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
                 specs))))
     (nreverse specs)))
 
-(defun arch-daemons--systemd-active-unit-specs (provider-sym)
-  "Query active systemd unit `FragmentPath' and `ExecStart' for PROVIDER-SYM."
+(defun arch-daemons--systemctl-active-unit-specs (provider-sym)
+  "Query active service specs for PROVIDER-SYM via `systemctl.el' and D-Bus."
+  (let* ((manager (arch-daemons--systemd-manager provider-sym))
+         (bus (systemctl--bus-for-manager manager))
+         (units (systemctl--list-units manager '("*.service")))
+         (specs nil))
+    (dolist (u units)
+      (when (string-equal (alist-get 'active-state u) "active")
+        (let* ((unit (alist-get 'unit u))
+               (path (alist-get 'dbus-path u))
+               (fragment (when path
+                           (ignore-errors
+                             (dbus-get-property
+                              bus "org.freedesktop.systemd1" path
+                              "org.freedesktop.systemd1.Unit" "FragmentPath"))))
+               (exec-raw (when path
+                           (ignore-errors
+                             (dbus-get-property
+                              bus "org.freedesktop.systemd1" path
+                              "org.freedesktop.systemd1.Service" "ExecStart"))))
+               (exec-paths (delq nil
+                                 (delete-dups
+                                  (mapcar (lambda (entry)
+                                            (when (and (listp entry)
+                                                       (stringp (car entry)))
+                                              (car entry)))
+                                          exec-raw)))))
+          (push (list :unit unit
+                      :provider provider-sym
+                      :fragment-path (unless (string-empty-p (or fragment ""))
+                                       fragment)
+                      :exec-paths exec-paths)
+                specs))))
+    (nreverse specs)))
+
+(defun arch-daemons--systemd-active-unit-specs-cli (provider-sym)
+  "Query active service `FragmentPath' and `ExecStart' via CLI for PROVIDER-SYM."
   (when (arch-daemons--executable-find "systemctl")
     (let* ((base (if (eq provider-sym 'systemd-user)
                      '("systemctl" "--user")
@@ -763,6 +1013,16 @@ PROVIDER-SYM is `systemd-user' or `systemd-system'."
          (arch-daemons--run-command
           (append base '("show" "--property=Id,FragmentPath,ExecStart") units))
          provider-sym)))))
+
+(defun arch-daemons--systemd-active-unit-specs (provider-sym)
+  "Query active systemd unit `FragmentPath' and `ExecStart' for PROVIDER-SYM."
+  (if (arch-daemons--use-systemctl-el-p)
+      (condition-case nil
+          (arch-daemons--systemctl-active-unit-specs provider-sym)
+        (dbus-error
+         (when (eq arch-daemons-systemd-backend 'auto)
+           (arch-daemons--systemd-active-unit-specs-cli provider-sym))))
+    (arch-daemons--systemd-active-unit-specs-cli provider-sym)))
 
 (defun arch-daemons--match-files-against-units (pkg-files-alist unit-specs)
   "Match PKG-FILES-ALIST `((pkg . files) ...)' against active UNIT-SPECS."
@@ -1137,11 +1397,17 @@ Annotates items with `arch-daemons-config' and optional RESTART-MAP."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'arch-daemons-inspect)
     (define-key map (kbd "l")   #'arch-daemons-view-logs)
+    (define-key map (kbd "S")   #'arch-daemons-status)
     (define-key map (kbd "s")   #'arch-daemons-start)
     (define-key map (kbd "k")   #'arch-daemons-stop)
     (define-key map (kbd "r")   #'arch-daemons-restart)
+    (define-key map (kbd "L")   #'arch-daemons-reload)
+    (define-key map (kbd "O")   #'arch-daemons-reload-or-restart)
     (define-key map (kbd "e")   #'arch-daemons-enable)
     (define-key map (kbd "d")   #'arch-daemons-disable)
+    (define-key map (kbd "M")   #'arch-daemons-mask)
+    (define-key map (kbd "U")   #'arch-daemons-unmask)
+    (define-key map (kbd "D")   #'arch-daemons-daemon-reload)
     (define-key map (kbd "R")   #'arch-daemons-check-restarts)
     (define-key map (kbd "A")   #'arch-daemons-restart-affected)
     (define-key map (kbd "f")   #'arch-daemons-filter-menu)
@@ -1295,6 +1561,97 @@ MESSAGE-FMT is the format string for the status message."
   (arch-daemons--execute-action
    "disable" #'arch-daemons-provider-disable-fn "Disabled %s (%s)"))
 
+(defun arch-daemons-reload ()
+  "Reload configuration for the daemon at point."
+  (interactive)
+  (arch-daemons--execute-action
+   "reload" #'arch-daemons-provider-reload-fn "Reloaded %s (%s)"))
+
+(defun arch-daemons-reload-or-restart ()
+  "Reload or restart the daemon at point."
+  (interactive)
+  (arch-daemons--execute-action
+   "reload-or-restart"
+   #'arch-daemons-provider-reload-or-restart-fn
+   "Reloaded/restarted %s (%s)"))
+
+(defun arch-daemons-mask ()
+  "Mask the daemon at point."
+  (interactive)
+  (arch-daemons--execute-action
+   "mask" #'arch-daemons-provider-mask-fn "Masked %s (%s)"))
+
+(defun arch-daemons-unmask ()
+  "Unmask the daemon at point."
+  (interactive)
+  (arch-daemons--execute-action
+   "unmask" #'arch-daemons-provider-unmask-fn "Unmasked %s (%s)"))
+
+(defun arch-daemons-status ()
+  "Show detailed status for the daemon at point."
+  (interactive)
+  (let* ((item (arch-daemons--item-at-point))
+         (provider (arch-daemons-get-provider (arch-daemons-item-provider item))))
+    (if-let* ((fn (and provider (arch-daemons-provider-status-fn provider))))
+        (funcall fn (arch-daemons-item-id item))
+      (arch-daemons-inspect))))
+
+;;;###autoload
+(defun arch-daemons-daemon-reload (&optional manager)
+  "Reload systemd manager configuration for MANAGER (`user' or `system')."
+  (interactive
+   (list (when-let* ((item (and (derived-mode-p 'arch-daemons-mode)
+                                (tabulated-list-get-id)))
+                     (prov (arch-daemons-item-provider item))
+                     ((memq prov '(systemd-user systemd-system))))
+           (arch-daemons--systemd-manager prov))))
+  (let ((mgr (or manager
+                 (intern (completing-read "Daemon reload manager: "
+                                          '("user" "system") nil t)))))
+    (if (and (arch-daemons--use-systemctl-el-p)
+             (fboundp 'systemctl-daemon-reload))
+        (systemctl-daemon-reload mgr)
+      (unless (arch-daemons--executable-find "systemctl")
+        (user-error "Systemctl executable not found"))
+      (arch-daemons--run-command
+       (if (eq mgr 'user)
+           '("systemctl" "--user" "daemon-reload")
+         '("sudo" "systemctl" "daemon-reload"))))
+    (message "Reloaded systemd %s daemon" mgr)
+    (when (derived-mode-p 'arch-daemons-mode)
+      (arch-daemons-refresh))))
+
+;;;###autoload
+(defun arch-daemons-open-systemctl-ui (&optional manager)
+  "Open `systemctl-ui' for MANAGER (`user' or `system')."
+  (interactive
+   (list (when-let* ((item (and (derived-mode-p 'arch-daemons-mode)
+                                (tabulated-list-get-id)))
+                     (prov (arch-daemons-item-provider item))
+                     ((memq prov '(systemd-user systemd-system))))
+           (arch-daemons--systemd-manager prov))))
+  (when (file-remote-p (arch--target-directory))
+    (user-error "`systemctl-ui' only supports local D-Bus"))
+  (unless (and (or (featurep 'systemctl-ui)
+                   (require 'systemctl-ui nil t))
+               (fboundp 'systemctl-ui))
+    (user-error "Package `systemctl-ui' is not available"))
+  (if manager
+      (systemctl-ui manager)
+    (call-interactively #'systemctl-ui)))
+
+;;;###autoload
+(defun arch-daemons-systemctl-power-menu ()
+  "Open `systemctl-power-menu' for local system power management."
+  (interactive)
+  (when (file-remote-p (arch--target-directory))
+    (user-error "`systemctl-power-menu' only supports local D-Bus"))
+  (unless (and (or (featurep 'systemctl)
+                   (require 'systemctl nil t))
+               (fboundp 'systemctl-power-menu))
+    (user-error "Package `systemctl' is not available"))
+  (systemctl-power-menu))
+
 (defun arch-daemons-view-logs ()
   "View logs for the daemon at point."
   (interactive)
@@ -1374,12 +1731,20 @@ MESSAGE-FMT is the format string for the status message."
     ("s" "Start daemon"           arch-daemons-start)
     ("k" "Stop daemon"            arch-daemons-stop)
     ("r" "Restart daemon"         arch-daemons-restart)
+    ("L" "Reload daemon"          arch-daemons-reload)
+    ("O" "Reload or restart"      arch-daemons-reload-or-restart)
     ("e" "Enable daemon"          arch-daemons-enable)
     ("d" "Disable daemon"         arch-daemons-disable)
+    ("M" "Mask unit"              arch-daemons-mask)
+    ("U" "Unmask unit"            arch-daemons-unmask)
     ("A" "Restart affected plan"  arch-daemons-restart-affected)]
-   ["Inspect & Restart Check"
+   ["Inspect & Systemctl Tools"
+    ("S"  "Unit status"           arch-daemons-status)
     ("l"  "View logs"             arch-daemons-view-logs)
     ("in" "Inspect details"       arch-daemons-inspect)
+    ("D"  "Systemd daemon-reload" arch-daemons-daemon-reload)
+    ("xu" "Open systemctl-ui"     arch-daemons-open-systemctl-ui)
+    ("xp" "Power menu"            arch-daemons-systemctl-power-menu)
     ("v"  "Verify config"         arch-daemons-verify-config)
     ("R"  "Detect stale restarts" arch-daemons-check-restarts)
     ("g"  "Refresh"               arch-daemons-refresh)]
