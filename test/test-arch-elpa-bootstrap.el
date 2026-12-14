@@ -37,7 +37,16 @@
     (should-not (memq 'epsilon arch-elpa-upgrade-packages-list))
     (should-not (memq 'zeta arch-elpa-upgrade-packages-list))
     (should (memq 'epsilon arch-elpa-packages-list))
-    (should (memq 'zeta arch-elpa-packages-list))))
+    (should (memq 'zeta arch-elpa-packages-list)))
+  (let ((arch-elpa-packages-list nil)
+        (arch-elpa-upgrade-packages-list nil)
+        (arch-elpa-package-groups '((core . (delta alpha))
+                                    (install-extras . (epsilon)))))
+    (arch-elpa-register-groups)
+    (should (equal (arch-elpa-get-group-packages 'core) '(delta alpha)))
+    (should (equal (arch-elpa-get-group-packages 'install-extras) '(epsilon)))
+    (should (equal arch-elpa-upgrade-packages-list '(delta alpha)))
+    (should (equal arch-elpa-packages-list '(delta alpha epsilon)))))
 
 (ert-deftest arch-elpa-bootstrap-test-commit-marker-persistence ()
   "Write, read, match, and clear .elpaish-commit markers cleanly."
