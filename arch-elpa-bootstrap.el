@@ -1202,7 +1202,14 @@ When REFRESH is non-nil, refresh package archives first."
                        (funcall finalize-desc new-desc nil)
                        (arch-elpa--run-package-updated-hooks pkg 'upgraded res)
                        res))
-                 (user-error (list :status :up-to-date :pkg pkg))
+                 (user-error
+                  (let ((arch-desc (cadr (assq pkg package-archive-contents))))
+                    (if (and arch-desc
+                             (or (null inst-ver)
+                                 (not (version-list-< inst-ver
+                                                      (package-desc-version arch-desc)))))
+                        (list :status :up-to-date :pkg pkg)
+                      (list :status :failed :pkg pkg :error (error-message-string sub-err)))))
                  (error (signal (car sub-err) (cdr sub-err))))))
             (t
              (let* ((installed-desc (cadr (assq pkg package-alist)))
@@ -1586,12 +1593,13 @@ when complete and returns a cancellation handle function."
                               (format "%s: %s" k
                                       (arch-elpa--format-duration (map-elt sprite-times k))))
                             (sort (map-keys sprite-times) #'string<))))
-        (list (cons "Sprites" (string-join parts ", ")))))))
+        (list (cons "Sprites" parts))))))
 
 (defun arch-elpa--plan-session (plan)
   "Return or initialize the runtime session plist for `arch-elpa' PLAN."
   (or (map-elt arch-elpa--plan-sessions (hitl-plan-id plan))
-      (let ((session (list :action 'upgrade
+      (let ((session (list :plan plan
+                           :action 'upgrade
                            :stream 'snapshot
                            :results nil
                            :active-builds (make-hash-table :test #'equal)
@@ -1870,14 +1878,20 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                   (arch-elpa--plan-record-result session res)
                   (error "No recipe found in repository")))
             (let* ((clean-hash (arch-elpa--repo-clean-hash recipe))
+                   (staging-dir (make-temp-file "elpaish-sprite-build-" t))
+                   (cleanup-staging (lambda ()
+                                      (when (and staging-dir (file-directory-p staging-dir))
+                                        (ignore-errors (delete-directory staging-dir t)))))
                    (dispatch-t0 (float-time))
                    (fut (condition-case dispatch-err
                             (apply #'elpaish-async-build-package-in-sprite
                                    (or recipe pkg)
                                    :stream stream
+                                   :staging-dir staging-dir
                                    (when sprite-target (list :sprite sprite-target)))
                           (error
                            (list :status :failed :pkg pkg
+                                 :stage :dispatch
                                  :error (error-message-string dispatch-err))))))
               (if (and (fboundp 'sprite-future-p) (sprite-future-p fut)
                        (fboundp 'sprite-future-then))
@@ -1891,7 +1905,8 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                (setf (map-elt sprite-times skey)
                                      (+ (or (map-elt sprite-times skey) 0.0) dur))
                                (funcall release-target)
-                               (let* ((res (funcall handler))
+                               (let* ((res (unwind-protect (funcall handler)
+                                             (funcall cleanup-staging)))
                                       (st (plist-get res :status))
                                       (utd (memq st '(:up-to-date :already-installed)))
                                       (step-status (cond ((eq st :failed) 'failed)
@@ -1909,7 +1924,8 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                   plan step-id step-status msg
                                   (list :sprite skey :sprite-time dur))))))))
                     (setf (map-elt active-builds step-id)
-                          (list :future fut :target sprite-target :start-time dispatch-t0))
+                          (list :future fut :target sprite-target :staging-dir staging-dir
+                                :start-time dispatch-t0))
                     (sprite-future-then
                      fut
                      (lambda (build-res)
@@ -1924,19 +1940,18 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                                  (prev-ver (and prev-desc
                                                                 (package-version-join
                                                                  (package-desc-version prev-desc)))))
-                                            (unwind-protect
-                                                (arch-elpa--install-built-artifact
-                                                 pkg artifact recipe prev-ver clean-hash
-                                                 (or stream 'snapshot) t)
-                                              (when (and artifact (file-exists-p artifact))
-                                                (let ((parent-dir (file-name-directory artifact)))
-                                                  (if (and parent-dir (file-directory-p parent-dir)
-                                                           (string-match-p "elpaish-sprite-build-" parent-dir))
-                                                      (delete-directory parent-dir t)
-                                                    (delete-file artifact))))))
-                                        (list :status :failed :pkg pkg
-                                              :error (or (plist-get build-res :error)
-                                                         "Build failed in sprite worker")))
+                                            (arch-elpa--install-built-artifact
+                                             pkg artifact recipe prev-ver clean-hash
+                                             (or stream 'snapshot) t))
+                                        (let ((stage (plist-get build-res :stage))
+                                              (err-msg (or (plist-get build-res :error)
+                                                           "Build failed in sprite worker")))
+                                          (list :status :failed :pkg pkg :stage stage
+                                                :error (if stage
+                                                           (format "[%s] %s"
+                                                                   (string-remove-prefix ":" (symbol-name stage))
+                                                                   err-msg)
+                                                         err-msg))))
                                     (error
                                      (list :status :failed :pkg pkg
                                            :error (error-message-string install-err)))))))
@@ -1947,6 +1962,7 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                   (list :status :failed :pkg pkg
                                         :error (arch-elpa--rejection-message reject-val))))))
                     (hitl-plan-async (format "building in %s" (or sprite-target "sprite"))))
+                (funcall cleanup-staging)
                 (funcall release-target)
                 (arch-elpa--plan-record-result session fut)
                 (if (eq (plist-get fut :status) :failed)
@@ -2006,6 +2022,9 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
       (when-let* ((fut (plist-get info :future))
                   ((fboundp 'sprite-future-cancel)))
         (sprite-future-cancel fut :user-cancel))
+      (when-let* ((sdir (plist-get info :staging-dir))
+                  ((file-directory-p sdir)))
+        (ignore-errors (delete-directory sdir t)))
       (when-let* ((tgt (plist-get info :target))
                   ((member tgt (plist-get session :leased-targets)))
                   ((not (member tgt (plist-get session :idle-targets)))))
