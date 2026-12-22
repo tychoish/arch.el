@@ -35,6 +35,11 @@
 (require 'arch-elpa-bootstrap)
 
 (declare-function arch-debian--register "arch-debian")
+(declare-function arch-debian--parse-installed "arch-debian" (output))
+(declare-function arch-debian--parse-control "arch-debian" (output))
+(declare-function arch-debian--parse-dist-upgrade "arch-debian" (output &optional packages held-names))
+(declare-function arch-elpa-refresh-archives-async "arch-elpa-bootstrap" (callback))
+(declare-function arch-elpa-refresh-package-quickstart-async "arch-elpa-bootstrap" (&optional force callback))
 
 (defcustom arch-mcp-port 8769
   "Default TCP port used when starting the `arch' MCP service standalone."
@@ -155,196 +160,101 @@ DEPGRAPH is used when present to include dependency counts."
         (push key out)))
     out))
 
-(mcpkit-register-tool 'arch_elpa_upgrade 'arch
-  :description "Upgrade installed Emacs packages. Name them in packages, or set all to upgrade everything with a newer archive version; archives refresh at most once and up-to-date packages are skipped. reinstall forces reinstallation. async runs in a background runner and returns immediately."
-  :input-schema '(:type "object"
-                  :properties (:packages (:type "array" :items (:type "string")
-                                          :description "Packages to upgrade")
-                               :all (:type "boolean"
-                                     :description "Upgrade every upgradable package (default when packages is omitted)")
-                               :refresh (:type "boolean" :description "Refresh package archives first")
-                               :reinstall (:type "boolean" :description "Reinstall named packages even if current")
-                               :async (:type "boolean" :description "Run asynchronously and return immediately")
-                               :pool_size (:type "integer" :description "Worker pool size for async (default 4)"))
-                  :required [])
-  (arch-mcp--with-headless-prompts
-    (let ((packages (arch-mcp--list (plist-get args :packages))))
-      (arch-elpa-ops-upgrade :packages packages
-                             :all (or (arch-mcp--true args :all) (null packages))
-                             :refresh (arch-mcp--true args :refresh)
-                             :reinstall (arch-mcp--true args :reinstall)
-                             :async (arch-mcp--true args :async)
-                             :pool-size (plist-get args :pool_size)))))
+(defun arch-mcp--defer-done (done err result)
+  "Invoke DONE with (ERR RESULT) on the next timer tick."
+  (run-at-time 0 nil done err result))
 
-(mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade")
+(defun arch-mcp--defer (fn done)
+  "Run zero-arg FN on the next timer tick and deliver its result to DONE."
+  (run-at-time 0 nil
+               (lambda ()
+                 (condition-case err
+                     (funcall done nil (funcall fn))
+                   (error (funcall done (error-message-string err) nil))))))
 
-(mcpkit-register-tool 'arch_elpa_install 'arch
-  :description "Install missing Emacs ELPA packages via arch-elpa-bootstrap. Pass packages to install specific names, or omit to install configured bootstrap packages."
-  :input-schema '(:type "object"
-                  :properties (:packages (:type "array" :items (:type "string")
-                                          :description "Package names to install (defaults to configured catalog)")
-                               :refresh (:type "boolean" :description "Refresh package-archive-contents first")
-                               :async (:type "boolean" :description "Run asynchronously without blocking"))
-                  :required [])
-  (arch-mcp--with-headless-prompts
-    (let* ((pkg-names (arch-mcp--list (plist-get args :packages)))
-           (targets (or (mapcar #'intern pkg-names) arch-elpa-packages-list))
-           (refresh (arch-mcp--true args :refresh))
-           (async (arch-mcp--true args :async)))
-      (unless targets
-        (user-error "No packages provided and `arch-elpa-packages-list' is empty"))
-      (if async
-          (progn
-            (arch-elpa-install-packages targets :refresh refresh :async t)
-            (list :status "started"
-                  :packages (vconcat (mapcar #'symbol-name targets))))
-        (let ((results (arch-elpa-install-packages targets :refresh refresh :sync t)))
-          (list :status "ok"
-                :packages (vconcat (mapcar (lambda (r)
-                                             (list :package (symbol-name (plist-get r :package))
-                                                   :status (substring (symbol-name (plist-get r :status)) 1)
-                                                   :from (or (plist-get r :from) "")
-                                                   :to (or (plist-get r :to) "")
-                                                   :error (or (plist-get r :error) "")))
-                                           results))))))))
+(defun arch-mcp--ensure-elpa-initialized-async (callback)
+  "Ensure `package.el' tables are initialized without blocking.
+Calls CALLBACK with (ERR).  When `package-archive-contents' is nil,
+refreshes archives in a batch subprocess via
+`arch-elpa-refresh-archives-async'."
+  (unless (bound-and-true-p package--initialized)
+    (package-initialize t))
+  (if (bound-and-true-p package-archive-contents)
+      (run-at-time 0 nil callback nil)
+    (arch-elpa-refresh-archives-async callback)))
 
-(mcpkit-register-tool 'arch_elpa_list 'arch
-  :description "List Emacs ELPA packages from the catalog with version, archive, status, dependency counts, and .elpaish-commit tracking metadata."
-  :input-schema '(:type "object"
-                  :properties (:filter (:type "string"
-                                        :enum ["all" "installed" "upgradeable" "tracked" "zero-dependencies" "zero-dependents"]
-                                        :description "Package filter (default all)")
-                               :query (:type "string" :description "Case-insensitive substring filter on name or summary")
-                               :limit (:type "integer" :description "Maximum results to return (default 100, max 500)"))
-                  :required [])
-  (arch-elpa--ensure-initialized)
-  (let* ((filter (or (plist-get args :filter) "all"))
-         (query (when-let* ((q (plist-get args :query)))
-                  (unless (string-empty-p (string-trim q)) (downcase (string-trim q)))))
-         (limit (min 500 (max 1 (or (plist-get args :limit) 100))))
-         (need-graph (member filter '("zero-dependencies" "zero-dependents")))
-         (depgraph (when need-graph (arch-elpa-depgraph t)))
-         (matches nil))
-    (dolist (name (arch-elpa--all-names))
-      (let ((pkg (arch-elpa--pkg-for-name name)))
-        (when (and (arch-mcp--elpa-filter-match-p filter pkg depgraph)
-                   (or (null query)
-                       (string-match-p (regexp-quote query) (downcase (symbol-name name)))
-                       (string-match-p (regexp-quote query) (downcase (arch-elpa-pkg-summary pkg)))))
-          (push pkg matches))))
-    (setq matches (nreverse matches))
-    (let ((total (length matches))
-          (slice (seq-take matches limit)))
-      (list :total total
-            :returned (length slice)
-            :packages (vconcat (mapcar (lambda (p) (arch-mcp--elpa-pkg-plist p depgraph)) slice))))))
+(defun arch-mcp--clean-stale-command (elpa-dir dry-run)
+  "Return command line for a batch Emacs scanning or cleaning ELPA-DIR.
+When DRY-RUN is non-nil, report stale entries without deleting."
+  (list (expand-file-name invocation-name invocation-directory)
+        "--batch" "-Q"
+        "--eval"
+        (format "%S"
+                `(progn
+                   (setq load-path ',load-path)
+                   (setq package-user-dir ,elpa-dir)
+                   (setq print-length nil print-level nil)
+                   (require 'cl-lib)
+                   (require 'package)
+                   (require 'seq)
+                   (require 'arch-elpa-bootstrap)
+                   (let ((entries (arch-elpa--collect-stale-package-entries ,elpa-dir)))
+                     (if ,(not (null dry-run))
+                         (prin1 (list :dry_run t
+                                      :stale_count (length entries)
+                                      :stale_entries
+                                      (vconcat (mapcar (lambda (item)
+                                                         (list :dir (plist-get item :dir)
+                                                               :path (plist-get item :path)))
+                                                       entries))))
+                       (let ((deleted 0))
+                         (dolist (item entries)
+                           (let* ((dir-name (plist-get item :dir))
+                                  (full-dir (plist-get item :path))
+                                  (prefix (expand-file-name dir-name ,elpa-dir))
+                                  (associated (seq-filter #'file-exists-p
+                                                          (list (concat prefix ".tar")
+                                                                (concat prefix ".tar.sig")
+                                                                (concat prefix ".signed")
+                                                                (concat prefix ".el")))))
+                             (delete-directory full-dir t)
+                             (seq-do #'delete-file associated)
+                             (cl-incf deleted)))
+                         (prin1 (list :dry_run :json-false
+                                      :deleted_count deleted)))))))))
 
-(mcpkit-register-tool 'arch_elpa_package_info 'arch
-  :description "Inspect metadata, installed directory, dependencies, reverse dependencies, and .elpaish-commit tracking info for an ELPA package."
-  :input-schema '(:type "object"
-                  :properties (:package (:type "string" :description "ELPA package name"))
-                  :required ["package"])
-  (let ((pkg-str (plist-get args :package)))
-    (unless (and (stringp pkg-str) (not (string-empty-p (string-trim pkg-str))))
-      (user-error "Package name is required"))
-    (arch-elpa--ensure-initialized)
-    (let* ((sym (intern (string-trim pkg-str)))
-           (installed (arch-elpa--installed-desc sym))
-           (available (arch-elpa--available-desc sym))
-           (pkg (arch-elpa--pkg-for-name sym))
-           (graph (arch-elpa-depgraph t))
-           (deps (when installed (arch-depgraph-dependencies graph sym)))
-           (dependents (when installed (arch-depgraph-dependents graph sym)))
-           (commit-info (arch-elpa--read-installed-commit sym)))
-      (unless (or installed available (package-built-in-p sym))
-        (user-error "Unknown ELPA package: %s" pkg-str))
-      (list :package (symbol-name sym)
-            :version (arch-elpa-pkg-version pkg)
-            :available_version (if available
-                                   (package-version-join (package-desc-version available))
-                                 "")
-            :archive (arch-elpa-pkg-archive pkg)
-            :summary (arch-elpa-pkg-summary pkg)
-            :installed (arch-mcp--bool-json installed)
-            :upgradeable (arch-mcp--bool-json (arch-elpa-pkg-upgradeable-p pkg))
-            :built_in (arch-mcp--bool-json (arch-elpa-pkg-built-in-p pkg))
-            :directory (if (and installed (fboundp 'package-desc-dir) (package-desc-dir installed))
-                           (package-desc-dir installed)
-                         "")
-            :commit (or (plist-get commit-info :commit) "")
-            :stream (if-let* ((st (plist-get commit-info :stream))) (format "%s" st) "")
-            :in_install_list (arch-mcp--bool-json (memq sym arch-elpa-packages-list))
-            :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elpa-upgrade-packages-list))
-            :dependencies (vconcat (mapcar #'symbol-name deps))
-            :dependents (vconcat (mapcar #'symbol-name dependents))))))
+(defun arch-mcp--run-async-map (specs host callback)
+  "Run command SPECS in parallel via `arch--run-async' on HOST.
+Each element of SPECS is (KEY . ARGS).  Calls CALLBACK once all finish
+with an alist mapping KEY to (EXIT-CODE . STDOUT)."
+  (if (null specs)
+      (run-at-time 0 nil callback nil)
+    (let ((remaining (length specs))
+          (results nil)
+          (arch-host host))
+      (dolist (spec specs)
+        (let ((key (car spec))
+              (args (cdr spec)))
+          (arch--run-async
+           args
+           (lambda (code out)
+             (push (cons key (cons code out)) results)
+             (cl-decf remaining)
+             (when (zerop remaining)
+               (funcall callback results)))))))))
 
-(mcpkit-register-tool 'arch_elpa_clean_stale 'arch
-  :description "Find or remove older duplicate package version directories under package-user-dir. dry_run defaults to true; set dry_run=false to delete stale duplicates."
-  :input-schema '(:type "object"
-                  :properties (:dry_run (:type "boolean"
-                                         :description "When true (default), only report stale entries without deleting"))
-                  :required [])
-  (unless (and (boundp 'package-user-dir)
-               (stringp package-user-dir)
-               (file-directory-p package-user-dir))
-    (user-error "Package directory %s does not exist" package-user-dir))
-  (let* ((dry-run (if (plist-member args :dry_run)
-                      (eq (plist-get args :dry_run) t)
-                    t))
-         (entries (arch-elpa--collect-stale-package-entries package-user-dir)))
-    (if dry-run
-        (list :dry_run t
-              :stale_count (length entries)
-              :stale_entries (vconcat (mapcar (lambda (item)
-                                                (list :dir (plist-get item :dir)
-                                                      :path (plist-get item :path)))
-                                              entries)))
-      (let ((deleted (arch-mcp--with-headless-prompts
-                       (arch-elpa-clean-stale-packages t))))
-        (list :dry_run :json-false
-              :deleted_count deleted)))))
+(defun arch-mcp--name-set-from-output (output)
+  "Build an equal hash table from first whitespace token on each line of OUTPUT."
+  (map-into
+   (thread-last (split-string (or output "") "\n" t)
+     (seq-map (lambda (line) (car (split-string line " " t))))
+     (seq-filter #'identity)
+     (seq-map (lambda (name) (cons name t))))
+   '(hash-table :test equal)))
 
-(mcpkit-register-tool 'arch_elpa_refresh_quickstart 'arch
-  :description "Synchronize package load paths, reactivate loaded packages, and regenerate the optimized package-quickstart file."
-  :input-schema '(:type "object"
-                  :properties (:force (:type "boolean"
-                                       :description "Regenerate even when quickstart does not appear stale"))
-                  :required [])
-  (arch-mcp--with-headless-prompts
-    (let* ((force (arch-mcp--true args :force))
-           (refreshed (arch-elpa-refresh-package-quickstart force)))
-      (list :status "ok"
-            :refreshed (arch-mcp--bool-json refreshed)
-            :quickstart_file (or (bound-and-true-p package-quickstart-file) "")))))
-
-(mcpkit-register-tool 'arch_list_packages 'arch
-  :description "Read-only query of system packages using an arch.el backend (e.g. pacman, yay, apt)."
-  :input-schema '(:type "object"
-                  :properties (:filter (:type "string"
-                                        :enum ["installed" "all" "foreign" "updates"]
-                                        :description "Filter packages (default installed)")
-                               :query (:type "string" :description "Case-insensitive substring filter")
-                               :backend (:type "string" :description "Backend name (default arch-default-backend)")
-                               :host (:type "string" :description "Optional TRAMP directory for remote inspection")
-                               :limit (:type "integer" :description "Maximum entries to return (default 100, max 500)"))
-                  :required [])
-  (let* ((arch-host (let ((h (plist-get args :host)))
-                      (unless (or (null h) (string-empty-p h)) h)))
-         (backend (arch-mcp--resolve-backend (plist-get args :backend)))
-         (filter (or (plist-get args :filter) "installed"))
-         (query (when-let* ((q (plist-get args :query)))
-                  (unless (string-empty-p (string-trim q)) (downcase (string-trim q)))))
-         (limit (min 500 (max 1 (or (plist-get args :limit) 100))))
-         (pkgs (if (and (equal filter "all") (arch-backend-list-all-fn backend))
-                   (funcall (arch-backend-list-all-fn backend))
-                 (funcall (arch-backend-list-fn backend))))
-         (foreign-ht (when-let* ((fn (arch-backend-foreign-fn backend)))
-                       (funcall fn)))
-         (upgrade-ht (when (or (equal filter "updates")
-                               (member filter '("installed" "all" "foreign")))
-                       (when-let* ((fn (arch-backend-upgradeable-fn backend)))
-                         (funcall fn))))
-         (filtered
+(defun arch-mcp--os-list-result (backend filter query limit pkgs foreign-ht upgrade-ht)
+  "Filter, slice, and serialize OS PKGS for BACKEND using FILTER, QUERY, LIMIT."
+  (let* ((filtered
           (seq-filter
            (lambda (p)
              (let ((name (arch-pkg-name p))
@@ -368,8 +278,445 @@ DEPGRAPH is used when present to include dependency counts."
                                        (arch-mcp--os-pkg-plist p foreign-ht upgrade-ht))
                                      slice)))))
 
+(defun arch-mcp--apt-normalize-upgrade-names (packages raw-names native-arch)
+  "Normalize apt RAW-NAMES against installed PACKAGES using NATIVE-ARCH."
+  (when raw-names
+    (let ((native (string-trim (or native-arch "")))
+          (installed (seq-map #'arch-pkg-name packages)))
+      (seq-map (lambda (name)
+                 (let ((qualified (concat name ":" native)))
+                   (if (and (not (string-empty-p native))
+                            (not (member name installed))
+                            (member qualified installed))
+                       qualified
+                     name)))
+               raw-names))))
+
+(defun arch-mcp--list-packages-async (backend host filter query limit done)
+  "Query BACKEND on HOST asynchronously and deliver results to DONE."
+  (let ((bname (arch-backend-name backend)))
+    (pcase bname
+      ((or "pacman" "yay")
+       (let* ((all-p (equal filter "all"))
+              (want-yay-upgrades (or (equal bname "yay")
+                                     (and (null host) (executable-find "yay"))))
+              (specs (delq nil
+                           (list (cons 'pkgs (if all-p
+                                                 '("pacman" "--sync" "--search" ".")
+                                               '("pacman" "--query")))
+                                 (when (and all-p (equal bname "yay"))
+                                   (cons 'aur '("yay" "--sync" "--list" "--aur" "--quiet")))
+                                 (cons 'foreign '("pacman" "--query" "--foreign"))
+                                 (cons 'upgrades '("pacman" "--query" "--upgrades"))
+                                 (when want-yay-upgrades
+                                   (cons 'aur-upgrades
+                                         '("yay" "--query" "--upgrades" "--aur")))))))
+         (arch-mcp--run-async-map
+          specs host
+          (lambda (res)
+            (condition-case err
+                (let* ((pkgs-out (or (cddr (assq 'pkgs res)) ""))
+                       (sync-pkgs (if all-p
+                                      (arch--parse-search-output pkgs-out)
+                                    (arch--parse-installed-output pkgs-out)))
+                       (pkgs (if (and all-p (equal bname "yay"))
+                                 (let* ((sync-names
+                                         (map-into
+                                          (seq-map (lambda (p) (cons (arch-pkg-name p) t))
+                                                   sync-pkgs)
+                                          '(hash-table :test equal)))
+                                        (aur-out (or (cddr (assq 'aur res)) ""))
+                                        (aur-names (seq-filter #'identity
+                                                               (split-string aur-out "\n" t))))
+                                   (append
+                                    sync-pkgs
+                                    (thread-last aur-names
+                                      (seq-remove (lambda (n) (map-elt sync-names n)))
+                                      (seq-map (lambda (n)
+                                                 (arch-pkg--make :name n
+                                                                 :version "<aur>"
+                                                                 :repo "aur"
+                                                                 :description ""
+                                                                 :installed-p nil))))))
+                               sync-pkgs))
+                       (foreign-ht (arch-mcp--name-set-from-output
+                                    (cddr (assq 'foreign res))))
+                       (upgrade-out (concat (or (cddr (assq 'upgrades res)) "")
+                                            "\n"
+                                            (or (cddr (assq 'aur-upgrades res)) "")))
+                       (upgrade-ht
+                        (map-into
+                         (seq-map (lambda (e) (cons (plist-get e :name) t))
+                                  (arch--parse-upgrade-lines upgrade-out))
+                         '(hash-table :test equal))))
+                  (funcall done nil
+                           (arch-mcp--os-list-result backend filter query limit
+                                                     pkgs foreign-ht upgrade-ht)))
+              (error (funcall done (error-message-string err) nil)))))))
+      ("apt"
+       (let* ((all-p (equal filter "all"))
+              (specs (delq nil
+                           (list (cons 'installed
+                                       '("dpkg-query" "--show"
+                                         "--showformat=${db:Status-Status}\t${binary:Package}\t${Version}\t${binary:Summary}\t${Depends}, ${Pre-Depends}\n"))
+                                 (when all-p
+                                   (cons 'avail '("apt-cache" "dumpavail")))
+                                 (cons 'upgrades '("apt-get" "--simulate" "dist-upgrade"))
+                                 (cons 'arch '("dpkg" "--print-architecture"))))))
+         (arch-mcp--run-async-map
+          specs host
+          (lambda (res)
+            (condition-case err
+                (let* ((inst-entry (cdr (assq 'installed res)))
+                       (_ (unless (and (integerp (car inst-entry)) (zerop (car inst-entry)))
+                            (error "Debian query failed: dpkg-query (exit %s)" (car inst-entry))))
+                       (installed (arch-debian--parse-installed (cdr inst-entry)))
+                       (pkgs (if all-p
+                                 (let ((inst-ht (map-into
+                                                 (seq-map (lambda (p) (cons (arch-pkg-name p) p))
+                                                          installed)
+                                                 '(hash-table :test equal)))
+                                       (avail-ht (make-hash-table :test #'equal))
+                                       (avail-out (or (cddr (assq 'avail res)) "")))
+                                   (seq-do
+                                    (lambda (md)
+                                      (when-let* ((name (plist-get md 'name)))
+                                        (setf (map-elt avail-ht name)
+                                              (or (map-elt inst-ht name)
+                                                  (arch-pkg--make
+                                                   :name name :repo "apt"
+                                                   :version (plist-get md 'version)
+                                                   :description (plist-get md 'description))))))
+                                    (arch-debian--parse-control avail-out))
+                                   (map-do (lambda (name pkg) (setf (map-elt avail-ht name) pkg))
+                                           inst-ht)
+                                   (map-values avail-ht))
+                               installed))
+                       (raw-upgrades (arch-debian--parse-dist-upgrade
+                                      (or (cddr (assq 'upgrades res)) "")))
+                       (norm-names (arch-mcp--apt-normalize-upgrade-names
+                                    installed
+                                    (mapcar (lambda (r) (plist-get r :name)) raw-upgrades)
+                                    (cddr (assq 'arch res))))
+                       (upgrade-ht (map-into
+                                    (seq-map (lambda (name) (cons name t)) norm-names)
+                                    '(hash-table :test equal)))
+                       (foreign-ht (make-hash-table :test #'equal)))
+                  (funcall done nil
+                           (arch-mcp--os-list-result backend filter query limit
+                                                     pkgs foreign-ht upgrade-ht)))
+              (error (funcall done (error-message-string err) nil)))))))
+      (_
+       (arch-mcp--defer
+        (lambda ()
+          (let* ((arch-host host)
+                 (pkgs (if (and (equal filter "all") (arch-backend-list-all-fn backend))
+                           (funcall (arch-backend-list-all-fn backend))
+                         (funcall (arch-backend-list-fn backend))))
+                 (foreign-ht (when-let* ((fn (arch-backend-foreign-fn backend)))
+                               (funcall fn)))
+                 (upgrade-ht (when-let* ((fn (arch-backend-upgradeable-fn backend)))
+                               (funcall fn))))
+            (arch-mcp--os-list-result backend filter query limit
+                                      pkgs foreign-ht upgrade-ht)))
+        done)))))
+
+(defun arch-mcp--package-info-async (backend host pkg-name done)
+  "Fetch info for PKG-NAME from BACKEND on HOST asynchronously via DONE."
+  (let* ((bname (arch-backend-name backend))
+         (finish (lambda (info)
+                  (if info
+                      (funcall done nil
+                               (list :package pkg-name
+                                     :backend bname
+                                     :info (arch-mcp--normalize-info-plist info)))
+                    (funcall done
+                             (format "No package information found for %s (%s)"
+                                     pkg-name bname)
+                             nil)))))
+    (pcase bname
+      ((or "pacman" "yay")
+       (let ((arch-host host))
+         (arch--run-async
+          (list "pacman" "--query" "--info" pkg-name)
+          (lambda (code out)
+            (if (and (integerp code) (zerop code)
+                     (not (string-empty-p (string-trim (or out "")))))
+                (funcall finish (arch--parse-info-output out))
+              (let ((arch-host host))
+                (arch--run-async
+                 (list "pacman" "--sync" "--info" pkg-name)
+                 (lambda (code2 out2)
+                   (if (and (integerp code2) (zerop code2)
+                            (not (string-empty-p (string-trim (or out2 "")))))
+                       (funcall finish (arch--parse-info-output out2))
+                     (funcall finish nil))))))))))
+      ("apt"
+       (let ((arch-host host))
+         (arch--run-async
+          (list "apt-cache" "--no-all-versions" "show" "--" pkg-name)
+          (lambda (code out)
+            (if (and (integerp code) (zerop code)
+                     (not (string-empty-p (string-trim (or out "")))))
+                (funcall finish (car (arch-debian--parse-control out)))
+              (funcall finish nil))))))
+      (_
+       (arch-mcp--defer
+        (lambda ()
+          (let* ((arch-host host)
+                 (info-fn (arch-backend-info-fn backend))
+                 (info (and info-fn (funcall info-fn pkg-name))))
+            (unless info
+              (user-error "No package information found for %s (%s)"
+                          pkg-name bname))
+            (list :package pkg-name
+                  :backend bname
+                  :info (arch-mcp--normalize-info-plist info))))
+        done)))))
+
+(mcpkit-register-tool 'arch_elpa_upgrade 'arch
+  :async t
+  :description "Upgrade installed Emacs packages asynchronously. Name them in packages, or set all to upgrade everything with a newer archive version; archives refresh asynchronously at most once and up-to-date packages are skipped. reinstall forces reinstallation. Always dispatches in the background and returns immediately."
+  :input-schema '(:type "object"
+                  :properties (:packages (:type "array" :items (:type "string")
+                                          :description "Packages to upgrade")
+                               :all (:type "boolean"
+                                     :description "Upgrade every upgradable package (default when packages is omitted)")
+                               :refresh (:type "boolean" :description "Refresh package archives first")
+                               :reinstall (:type "boolean" :description "Reinstall named packages even if current")
+                               :async (:type "boolean" :description "Deprecated; upgrades always run asynchronously")
+                               :pool_size (:type "integer" :description "Worker pool size for async (default 4)"))
+                  :required [])
+  (let* ((packages (arch-mcp--list (plist-get args :packages)))
+         (all (or (arch-mcp--true args :all) (null packages)))
+         (refresh (arch-mcp--true args :refresh))
+         (reinstall (arch-mcp--true args :reinstall))
+         (pool-size (plist-get args :pool_size)))
+    (arch-mcp--defer
+     (lambda ()
+       (arch-mcp--with-headless-prompts
+         (arch-elpa-ops-upgrade :packages packages
+                                :all all
+                                :refresh refresh
+                                :reinstall reinstall
+                                :async t
+                                :pool-size pool-size)))
+     done)))
+
+(mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade")
+
+(mcpkit-register-tool 'arch_elpa_install 'arch
+  :async t
+  :description "Install missing Emacs ELPA packages asynchronously via arch-elpa-bootstrap. Pass packages to install specific names, or omit to install configured bootstrap packages. Always dispatches in the background without blocking."
+  :input-schema '(:type "object"
+                  :properties (:packages (:type "array" :items (:type "string")
+                                          :description "Package names to install (defaults to configured catalog)")
+                               :refresh (:type "boolean" :description "Refresh package-archive-contents first")
+                               :async (:type "boolean" :description "Deprecated; installs always run asynchronously"))
+                  :required [])
+  (let* ((pkg-names (arch-mcp--list (plist-get args :packages)))
+         (targets (or (mapcar #'intern pkg-names) arch-elpa-packages-list))
+         (refresh (arch-mcp--true args :refresh)))
+    (unless targets
+      (user-error "No packages provided and `arch-elpa-packages-list' is empty"))
+    (arch-mcp--defer
+     (lambda ()
+       (arch-mcp--with-headless-prompts
+         (arch-elpa-install-packages targets :refresh refresh :async t)
+         (list :status "started"
+               :packages (vconcat (mapcar #'symbol-name targets)))))
+     done)))
+
+(mcpkit-register-tool 'arch_elpa_list 'arch
+  :async t
+  :description "List Emacs ELPA packages from the catalog with version, archive, status, dependency counts, and .elpaish-commit tracking metadata. Refreshes a cold archive cache asynchronously."
+  :input-schema '(:type "object"
+                  :properties (:filter (:type "string"
+                                        :enum ["all" "installed" "upgradeable" "tracked" "zero-dependencies" "zero-dependents"]
+                                        :description "Package filter (default all)")
+                               :query (:type "string" :description "Case-insensitive substring filter on name or summary")
+                               :limit (:type "integer" :description "Maximum results to return (default 100, max 500)"))
+                  :required [])
+  (let* ((filter (or (plist-get args :filter) "all"))
+         (query (when-let* ((q (plist-get args :query)))
+                  (unless (string-empty-p (string-trim q)) (downcase (string-trim q)))))
+         (limit (min 500 (max 1 (or (plist-get args :limit) 100)))))
+    (arch-mcp--ensure-elpa-initialized-async
+     (lambda (init-err)
+       (if init-err
+           (funcall done init-err nil)
+         (condition-case err
+             (cl-letf (((symbol-function 'arch-elpa--ensure-initialized) #'ignore))
+               (let* ((need-graph (member filter '("zero-dependencies" "zero-dependents")))
+                      (depgraph (when need-graph (arch-elpa-depgraph t)))
+                      (matches nil))
+                 (dolist (name (arch-elpa--all-names))
+                   (let ((pkg (arch-elpa--pkg-for-name name)))
+                     (when (and (arch-mcp--elpa-filter-match-p filter pkg depgraph)
+                                (or (null query)
+                                    (string-match-p (regexp-quote query) (downcase (symbol-name name)))
+                                    (string-match-p (regexp-quote query) (downcase (arch-elpa-pkg-summary pkg)))))
+                       (push pkg matches))))
+                 (setq matches (nreverse matches))
+                 (let ((total (length matches))
+                       (slice (seq-take matches limit)))
+                   (funcall done nil
+                            (list :total total
+                                  :returned (length slice)
+                                  :packages (vconcat (mapcar (lambda (p)
+                                                               (arch-mcp--elpa-pkg-plist p depgraph))
+                                                             slice)))))))
+           (error (funcall done (error-message-string err) nil))))))))
+
+(mcpkit-register-tool 'arch_elpa_package_info 'arch
+  :async t
+  :description "Inspect metadata, installed directory, dependencies, reverse dependencies, and .elpaish-commit tracking info for an ELPA package. Refreshes a cold archive cache asynchronously."
+  :input-schema '(:type "object"
+                  :properties (:package (:type "string" :description "ELPA package name"))
+                  :required ["package"])
+  (let ((pkg-str (plist-get args :package)))
+    (unless (and (stringp pkg-str) (not (string-empty-p (string-trim pkg-str))))
+      (user-error "Package name is required"))
+    (arch-mcp--ensure-elpa-initialized-async
+     (lambda (init-err)
+       (if init-err
+           (funcall done init-err nil)
+         (condition-case err
+             (cl-letf (((symbol-function 'arch-elpa--ensure-initialized) #'ignore))
+               (let* ((sym (intern (string-trim pkg-str)))
+                      (installed (arch-elpa--installed-desc sym))
+                      (available (arch-elpa--available-desc sym))
+                      (pkg (arch-elpa--pkg-for-name sym))
+                      (graph (arch-elpa-depgraph t))
+                      (deps (when installed (arch-depgraph-dependencies graph sym)))
+                      (dependents (when installed (arch-depgraph-dependents graph sym)))
+                      (commit-info (arch-elpa--read-installed-commit sym)))
+                 (unless (or installed available (package-built-in-p sym))
+                   (user-error "Unknown ELPA package: %s" pkg-str))
+                 (funcall done nil
+                          (list :package (symbol-name sym)
+                                :version (arch-elpa-pkg-version pkg)
+                                :available_version (if available
+                                                       (package-version-join (package-desc-version available))
+                                                     "")
+                                :archive (arch-elpa-pkg-archive pkg)
+                                :summary (arch-elpa-pkg-summary pkg)
+                                :installed (arch-mcp--bool-json installed)
+                                :upgradeable (arch-mcp--bool-json (arch-elpa-pkg-upgradeable-p pkg))
+                                :built_in (arch-mcp--bool-json (arch-elpa-pkg-built-in-p pkg))
+                                :directory (if (and installed (fboundp 'package-desc-dir) (package-desc-dir installed))
+                                               (package-desc-dir installed)
+                                             "")
+                                :commit (or (plist-get commit-info :commit) "")
+                                :stream (if-let* ((st (plist-get commit-info :stream))) (format "%s" st) "")
+                                :in_install_list (arch-mcp--bool-json (memq sym arch-elpa-packages-list))
+                                :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elpa-upgrade-packages-list))
+                                :dependencies (vconcat (mapcar #'symbol-name deps))
+                                :dependents (vconcat (mapcar #'symbol-name dependents))))))
+           (error (funcall done (error-message-string err) nil))))))))
+
+(mcpkit-register-tool 'arch_elpa_clean_stale 'arch
+  :async t
+  :description "Find or remove older duplicate package version directories under package-user-dir asynchronously in a batch subprocess. dry_run defaults to true; set dry_run=false to delete stale duplicates."
+  :input-schema '(:type "object"
+                  :properties (:dry_run (:type "boolean"
+                                         :description "When true (default), only report stale entries without deleting"))
+                  :required [])
+  (unless (and (boundp 'package-user-dir)
+               (stringp package-user-dir)
+               (file-directory-p package-user-dir))
+    (user-error "Package directory %s does not exist" package-user-dir))
+  (let* ((elpa-dir package-user-dir)
+         (dry-run (if (plist-member args :dry_run)
+                      (eq (plist-get args :dry_run) t)
+                    t))
+         (stdout-buf (generate-new-buffer " *arch-mcp-clean-stale*"))
+         (stderr-buf (generate-new-buffer " *arch-mcp-clean-stale-err*")))
+    (make-process
+     :name "arch-mcp-clean-stale"
+     :buffer stdout-buf
+     :stderr stderr-buf
+     :command (arch-mcp--clean-stale-command elpa-dir dry-run)
+     :connection-type 'pipe
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (memq (process-status proc) '(exit signal))
+         (let ((code (process-exit-status proc))
+               (out (if (buffer-live-p stdout-buf)
+                        (with-current-buffer stdout-buf (buffer-string))
+                      ""))
+               (err-out (if (buffer-live-p stderr-buf)
+                            (with-current-buffer stderr-buf (string-trim (buffer-string)))
+                          "")))
+           (when (buffer-live-p stdout-buf) (kill-buffer stdout-buf))
+           (when (buffer-live-p stderr-buf) (kill-buffer stderr-buf))
+           (if (not (zerop code))
+               (funcall done
+                        (format "clean_stale subprocess failed (exit %s)%s"
+                                code (if (string-empty-p err-out) "" (concat ": " err-out)))
+                        nil)
+             (condition-case parse-err
+                 (let ((result (car (read-from-string out))))
+                   (when (and (eq (plist-get result :dry_run) :json-false)
+                              (> (or (plist-get result :deleted_count) 0) 0))
+                     (arch-elpa-schedule-quickstart-refresh))
+                   (funcall done nil result))
+               (error (funcall done (error-message-string parse-err) nil))))))))))
+
+(mcpkit-register-tool 'arch_elpa_refresh_quickstart 'arch
+  :async t
+  :description "Synchronize package load paths, reactivate loaded packages, and regenerate the optimized package-quickstart file asynchronously."
+  :input-schema '(:type "object"
+                  :properties (:force (:type "boolean"
+                                       :description "Regenerate even when quickstart does not appear stale"))
+                  :required [])
+  (let* ((force (arch-mcp--true args :force))
+         (finished nil)
+         (finish (lambda (err refreshed)
+                   (unless finished
+                     (setq finished t)
+                     (let ((res (unless err
+                                  (list :status "ok"
+                                        :refreshed (arch-mcp--bool-json refreshed)
+                                        :quickstart_file (or (bound-and-true-p package-quickstart-file) "")))))
+                       (arch-mcp--defer-done done err res))))))
+    (if noninteractive
+        (run-at-time 0 nil
+                     (lambda ()
+                       (condition-case err
+                           (arch-mcp--with-headless-prompts
+                             (arch-elpa-refresh-package-quickstart-async force finish))
+                         (error (funcall finish (error-message-string err) nil)))))
+      (arch-mcp--with-headless-prompts
+        (arch-elpa-refresh-package-quickstart-async force finish)))))
+
+(mcpkit-register-tool 'arch_list_packages 'arch
+  :async t
+  :description "Read-only asynchronous query of system packages using an arch.el backend (e.g. pacman, yay, apt)."
+  :input-schema '(:type "object"
+                  :properties (:filter (:type "string"
+                                        :enum ["installed" "all" "foreign" "updates"]
+                                        :description "Filter packages (default installed)")
+                               :query (:type "string" :description "Case-insensitive substring filter")
+                               :backend (:type "string" :description "Backend name (default arch-default-backend)")
+                               :host (:type "string" :description "Optional TRAMP directory for remote inspection")
+                               :limit (:type "integer" :description "Maximum entries to return (default 100, max 500)"))
+                  :required [])
+  (let* ((host (let ((h (plist-get args :host)))
+                 (unless (or (null h) (string-empty-p h)) h)))
+         (backend (arch-mcp--resolve-backend (plist-get args :backend)))
+         (filter (or (plist-get args :filter) "installed"))
+         (query (when-let* ((q (plist-get args :query)))
+                  (unless (string-empty-p (string-trim q)) (downcase (string-trim q)))))
+         (limit (min 500 (max 1 (or (plist-get args :limit) 100)))))
+    (unless (member filter '("installed" "all" "foreign" "updates"))
+      (user-error "Unknown filter %S" filter))
+    (arch-mcp--list-packages-async backend host filter query limit done)))
+
 (mcpkit-register-tool 'arch_package_info 'arch
-  :description "Fetch detailed system package information via an arch.el backend."
+  :async t
+  :description "Fetch detailed system package information asynchronously via an arch.el backend."
   :input-schema '(:type "object"
                   :properties (:package (:type "string" :description "System package name")
                                :backend (:type "string" :description "Backend name (default arch-default-backend)")
@@ -378,17 +725,10 @@ DEPGRAPH is used when present to include dependency counts."
   (let ((pkg-str (plist-get args :package)))
     (unless (and (stringp pkg-str) (not (string-empty-p (string-trim pkg-str))))
       (user-error "Package name is required"))
-    (let* ((arch-host (let ((h (plist-get args :host)))
-                        (unless (or (null h) (string-empty-p h)) h)))
-           (backend (arch-mcp--resolve-backend (plist-get args :backend)))
-           (info-fn (arch-backend-info-fn backend))
-           (info (and info-fn (funcall info-fn (string-trim pkg-str)))))
-      (unless info
-        (user-error "No package information found for %s (%s)"
-                    pkg-str (arch-backend-name backend)))
-      (list :package (string-trim pkg-str)
-            :backend (arch-backend-name backend)
-            :info (arch-mcp--normalize-info-plist info)))))
+    (let* ((host (let ((h (plist-get args :host)))
+                   (unless (or (null h) (string-empty-p h)) h)))
+           (backend (arch-mcp--resolve-backend (plist-get args :backend))))
+      (arch-mcp--package-info-async backend host (string-trim pkg-str) done))))
 
 ;;;###autoload
 (defun arch-mcp-start (&optional port)

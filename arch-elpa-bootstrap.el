@@ -742,6 +742,10 @@ Returns non-nil when quickstart was refreshed."
 (defvar arch-elpa--quickstart-process nil
   "Batch subprocess regenerating `package-quickstart-file', or nil.")
 
+(defvar arch-elpa--quickstart-callbacks nil
+  "Callbacks waiting for `arch-elpa--quickstart-process'.
+Each is called with (ERR REFRESHED).")
+
 (defun arch-elpa--quickstart-command ()
   "Return the command line for a batch Emacs regenerating the quickstart file."
   (list (expand-file-name invocation-name invocation-directory)
@@ -763,31 +767,44 @@ Returns non-nil when quickstart was refreshed."
   "Finish an asynchronous quickstart refresh when PROCESS exits."
   (unless (process-live-p process)
     (setq arch-elpa--quickstart-process nil)
-    (if (zerop (process-exit-status process))
-        (progn
-          (setq arch-elpa-quickstart-rebuild-needed nil)
-          (arch-elpa--native-compile-quickstart)
-          (message "[arch-elpa] package quickstart refreshed"))
-      (message "[arch-elpa] package quickstart refresh failed (see %s)"
-               (buffer-name (process-buffer process))))))
+    (let ((callbacks (prog1 (nreverse arch-elpa--quickstart-callbacks)
+                       (setq arch-elpa--quickstart-callbacks nil)))
+          (ok (zerop (process-exit-status process)))
+          (err nil))
+      (if ok
+          (progn
+            (setq arch-elpa-quickstart-rebuild-needed nil)
+            (arch-elpa--native-compile-quickstart)
+            (message "[arch-elpa] package quickstart refreshed"))
+        (setq err (format "package quickstart refresh failed (see %s)"
+                          (buffer-name (process-buffer process))))
+        (message "[arch-elpa] %s" err))
+      (dolist (cb callbacks)
+        (funcall cb err ok)))))
 
 ;;;###autoload
-(defun arch-elpa-refresh-package-quickstart-async (&optional force)
+(defun arch-elpa-refresh-package-quickstart-async (&optional force callback)
   "Regenerate `package-quickstart-file' in a batch subprocess.
 Do nothing unless the quickstart file is stale or FORCE is non-nil.
-Noninteractive sessions refresh synchronously.  Return the subprocess, the
+Noninteractive sessions refresh synchronously.  When CALLBACK is non-nil,
+invoke it with (ERR REFRESHED).  Return the subprocess, the
 already-running one, or nil when nothing was started."
   (interactive "P")
   (setq arch-elpa--quickstart-refresh-timer nil)
   (cond
    (noninteractive
-    (arch-elpa-refresh-package-quickstart force)
+    (condition-case err
+        (let ((refreshed (arch-elpa-refresh-package-quickstart force)))
+          (when callback (funcall callback nil refreshed)))
+      (error (when callback (funcall callback (error-message-string err) nil))))
     nil)
    ((process-live-p arch-elpa--quickstart-process)
+    (when callback (push callback arch-elpa--quickstart-callbacks))
     arch-elpa--quickstart-process)
    ((or force (arch-elpa-package-quickstart-stale-p))
     (require 'package)
     (arch-elpa-sync-package-load-paths)
+    (when callback (push callback arch-elpa--quickstart-callbacks))
     (message "[arch-elpa] refreshing package quickstart in the background")
     (setq arch-elpa--quickstart-process
           (make-process :name "arch-elpa-quickstart"
@@ -795,7 +812,10 @@ already-running one, or nil when nothing was started."
                         :command (arch-elpa--quickstart-command)
                         :connection-type 'pipe
                         :noquery t
-                        :sentinel #'arch-elpa--quickstart-sentinel)))))
+                        :sentinel #'arch-elpa--quickstart-sentinel)))
+   (t
+    (when callback (funcall callback nil nil))
+    nil)))
 
 ;;;###autoload
 (defun arch-elpa-flush-package-quickstart (&optional force)
@@ -1324,6 +1344,62 @@ When REFRESH is non-nil, refresh package archives first."
 
 ;;; Cooperative Sync & Background Batch Runners
 
+(defvar arch-elpa--refresh-archives-process nil
+  "Batch subprocess refreshing ELPA archive contents, or nil.")
+
+(defvar arch-elpa--refresh-archives-callbacks nil
+  "Callbacks waiting for `arch-elpa--refresh-archives-process'.
+Each is called with (ERR).")
+
+(defun arch-elpa--refresh-archives-command ()
+  "Return the command line for a batch Emacs refreshing package archives."
+  (list (expand-file-name invocation-name invocation-directory)
+        "--batch" "-Q"
+        "--eval"
+        (format "%S"
+                `(progn
+                   (setq package-user-dir ,package-user-dir)
+                   (setq package-archives ',package-archives)
+                   (setq package-archive-priorities
+                         ',(bound-and-true-p package-archive-priorities))
+                   (require 'package)
+                   (package-initialize t)
+                   (package-refresh-contents)))))
+
+(defun arch-elpa--refresh-archives-sentinel (process _event)
+  "Finish an asynchronous archive refresh when PROCESS exits."
+  (unless (process-live-p process)
+    (setq arch-elpa--refresh-archives-process nil)
+    (let ((callbacks (prog1 (nreverse arch-elpa--refresh-archives-callbacks)
+                       (setq arch-elpa--refresh-archives-callbacks nil)))
+          (err (unless (zerop (process-exit-status process))
+                 (format "package archive refresh failed (see %s)"
+                         (buffer-name (process-buffer process))))))
+      (unless err
+        (condition-case read-err
+            (progn
+              (require 'package)
+              (package-read-all-archive-contents))
+          (error (setq err (error-message-string read-err)))))
+      (dolist (cb callbacks)
+        (funcall cb err)))))
+
+(defun arch-elpa-refresh-archives-async (callback)
+  "Refresh ELPA archive contents in a batch subprocess and call CALLBACK.
+CALLBACK is invoked with (ERR), where ERR is nil on success or an error
+message string on failure.  Reuses an in-flight refresh process."
+  (when callback
+    (push callback arch-elpa--refresh-archives-callbacks))
+  (if (process-live-p arch-elpa--refresh-archives-process)
+      arch-elpa--refresh-archives-process
+    (setq arch-elpa--refresh-archives-process
+          (make-process :name "arch-elpa-refresh-archives"
+                        :buffer (get-buffer-create " *arch-elpa-refresh-archives*")
+                        :command (arch-elpa--refresh-archives-command)
+                        :connection-type 'pipe
+                        :noquery t
+                        :sentinel #'arch-elpa--refresh-archives-sentinel))))
+
 (defun arch-elpa--ensure-archives-initialized (refresh &optional action)
   "Initialize `package.el' and refresh archives for ACTION when REFRESH or empty."
   (unless (bound-and-true-p package-archive-contents)
@@ -1426,7 +1502,8 @@ when complete and returns a cancellation handle function."
                      (sprite-future-p future))
             (sprite-future-cancel future :user-cancel)))))
      (t
-      (arch-elpa--ensure-archives-initialized refresh action)
+      (unless (bound-and-true-p package-archive-contents)
+        (package-initialize))
       (let* ((queue (copy-sequence target-pkgs))
              (total (length queue))
              (idx 0)
@@ -1441,7 +1518,14 @@ when complete and returns a cancellation handle function."
                 (when (timerp timer)
                   (cancel-timer timer)
                   (setq timer nil))
-                (setq arch-elpa--active-cancel-handle nil))))
+                (setq arch-elpa--active-cancel-handle nil)))
+             (start-stepping
+              (lambda ()
+                (message "[arch-elpa] %s %d package(s) asynchronously..."
+                         (if (eq action 'install) "Installing" "Bootstrapping")
+                         total)
+                (setq arch-elpa--active-cancel-handle cancel-fn)
+                (setq timer (run-at-time 0 nil step-fn)))))
         (setq step-fn
               (lambda ()
                 (setq timer nil)
@@ -1459,11 +1543,21 @@ when complete and returns a cancellation handle function."
                       (run-hook-with-args 'arch-elpa-bootstrap-finished-functions
                                           final-res action)
                       (when callback (funcall callback final-res)))))))
-        (message "[arch-elpa] %s %d package(s) asynchronously..."
-                 (if (eq action 'install) "Installing" "Bootstrapping")
-                 total)
-        (setq arch-elpa--active-cancel-handle cancel-fn)
-        (setq timer (run-at-time 0 nil step-fn))
+        (if (or refresh (null package-archive-contents))
+            (progn
+              (message "[arch-elpa] Refreshing package archive contents asynchronously...")
+              (setq arch-elpa--active-cancel-handle cancel-fn)
+              (arch-elpa-refresh-archives-async
+               (lambda (err)
+                 (unless cancelled
+                   (if err
+                       (progn
+                         (setq arch-elpa--active-cancel-handle nil)
+                         (message "[arch-elpa] Archive refresh failed: %s" err)
+                         (when callback
+                           (funcall callback (list (list :status :failed :error err)))))
+                     (funcall start-stepping))))))
+          (funcall start-stepping))
         cancel-fn)))))
 
 ;;;###autoload
@@ -2692,27 +2786,45 @@ When REINSTALL is non-nil, force reinstallation of PKG."
   "Upgrade installed PACKAGES, or all upgradable packages when ALL is non-nil.
 REFRESH refreshes archives at most once.  REINSTALL forces reinstallation.
 ASYNC runs in the background via `arch-elpa--do-packages-async' with
-POOL-SIZE workers and returns immediately.  Returns a structured plist."
+POOL-SIZE workers and returns immediately without calling synchronous
+`package-refresh-contents'.  Returns a structured plist."
   (let* ((start (float-time))
          (to-sym (lambda (x) (if (stringp x) (intern x) x)))
          (names (mapcar to-sym packages))
-         (targets (progn
-                    (unless (bound-and-true-p package--initialized)
-                      (package-initialize))
-                    (when (or refresh (null package-archive-contents))
-                      (package-refresh-contents))
-                    (if (and names (not all))
-                        names
-                      (seq-remove (lambda (pkg)
-                                    (arch-elpa--package-up-to-date-p pkg 'upgrade))
-                                  (mapcar #'car package-alist))))))
+         (select-targets
+          (lambda ()
+            (if (and names (not all))
+                names
+              (seq-remove (lambda (pkg)
+                            (arch-elpa--package-up-to-date-p pkg 'upgrade))
+                          (mapcar #'car package-alist))))))
+    (unless (bound-and-true-p package--initialized)
+      (package-initialize))
     (if async
-        (progn
-          (arch-elpa--do-packages-async
-           targets :action 'upgrade :refresh nil :pool-size (or pool-size 4))
-          (list :status "started"
-                :packages (vconcat (mapcar #'symbol-name targets))))
-      (let (upgraded failed (current 0))
+        (let* ((need-refresh (or refresh (null package-archive-contents)))
+               (dispatch
+                (lambda (targets)
+                  (arch-elpa--do-packages-async
+                   targets :action 'upgrade :refresh nil :pool-size (or pool-size 4)))))
+          (if need-refresh
+              (progn
+                (arch-elpa-refresh-archives-async
+                 (lambda (err)
+                   (if err
+                       (message "[arch-elpa] Async upgrade aborted: %s" err)
+                     (funcall dispatch (funcall select-targets)))))
+                (list :status "started"
+                      :refreshing t
+                      :packages (vconcat (mapcar #'symbol-name
+                                                 (if (and names (not all)) names nil)))))
+            (let ((targets (funcall select-targets)))
+              (funcall dispatch targets)
+              (list :status "started"
+                    :packages (vconcat (mapcar #'symbol-name targets))))))
+      (when (or refresh (null package-archive-contents))
+        (package-refresh-contents))
+      (let ((targets (funcall select-targets))
+            upgraded failed (current 0))
         (dolist (pkg targets)
           (let ((res (arch-elpa--ops-upgrade-one pkg reinstall)))
             (pcase (plist-get res :status)
