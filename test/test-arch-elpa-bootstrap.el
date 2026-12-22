@@ -13,6 +13,8 @@
 (require 'test-helper)
 (require 'arch-elpa-bootstrap)
 
+(declare-function elpaish-install--package-quickstart-refresh-optimize "elpaish-install" (orig-fn &rest args))
+
 (ert-deftest arch-elpa-bootstrap-test-register-packages-and-groups ()
   "Package and group registration respects install vs upgrade policies."
   (let ((arch-elpa-packages-list nil)
