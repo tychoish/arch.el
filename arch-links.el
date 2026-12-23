@@ -34,10 +34,11 @@
   system)   ; optional hostname restriction (nil matches all systems)
 
 (cl-defstruct (arch-link-scope (:constructor arch-link-scope-create))
-  "A scoped group of managed symlinks combining system name and path prefix."
+  "A group selected by system name and searched under a path prefix.
+Explicitly declared links are managed at their declared paths."
   name           ; scope identifier string or symbol
   system         ; hostname string (nil matches all systems)
-  prefix         ; directory tree prefix for discovery and scoping
+  prefix         ; directory tree prefix for selection and discovery
   links          ; list of `arch-link-def' structs or (PATH . TARGET) conses
   ignore-paths   ; path prefixes skipped during untracked discovery
   ignore-targets) ; target prefixes skipped during untracked discovery
@@ -66,7 +67,8 @@
      (replace-regexp-in-string "{{hostname}}" host path t t))))
 
 (defun arch-links--prefix-match-p (path prefixes)
-  "Return non-nil when PATH begins with any prefix in PREFIXES."
+  "Return non-nil when PATH starts with any expanded prefix in PREFIXES.
+Matching compares strings and does not require a path component boundary."
   (seq-some (lambda (prefix)
               (string-prefix-p (arch-links-expand-path prefix) path))
             prefixes))
@@ -215,25 +217,39 @@ Respects both SCOPE and global ignore prefixes."
 
 (defun arch-links--apply-link (info &optional allow-update)
   "Create or update symlink described by status plist INFO.
-Returns `created', `updated', or `skipped'."
+Returns `created', `updated', or `skipped'.
+Signal a user error when the reviewed path has changed."
   (let ((path (plist-get info :path))
         (target (plist-get info :target))
         (status (plist-get info :status))
         (sudo (plist-get info :sudo)))
+    (when (or (eq status 'missing) (and allow-update (eq status 'wrong-target)))
+      (let* ((link (file-symlink-p path))
+             (actual (and link (expand-file-name link (file-name-directory path)))))
+        (unless (file-exists-p target)
+          (user-error "Symlink target no longer exists: %s" target))
+        (cond
+         ((and actual (equal (file-truename actual) (file-truename target)))
+          (setq status 'ok))
+         ((eq status 'missing)
+          (when (or actual (file-exists-p path))
+            (user-error "Symlink path is no longer missing: %s" path)))
+         ((not (and actual (equal actual (plist-get info :actual))))
+          (user-error "Symlink path changed since review: %s" path)))))
     (cond
      ((eq status 'missing)
       (if sudo
-          (let ((exit (call-process "sudo" nil nil nil "ln" "-s" target path)))
+          (let ((exit (call-process "sudo" nil nil nil "ln" "-sT" "--" target path)))
             (unless (zerop exit)
-              (error "sudo ln -s failed (%d) for %s" exit path)))
+              (error "sudo ln -sT failed (%d) for %s" exit path)))
         (make-directory (file-name-directory path) t)
         (make-symbolic-link target path))
       'created)
      ((and allow-update (eq status 'wrong-target))
       (if sudo
-          (let ((exit (call-process "sudo" nil nil nil "ln" "-sfn" target path)))
+          (let ((exit (call-process "sudo" nil nil nil "ln" "-sfnT" "--" target path)))
             (unless (zerop exit)
-              (error "sudo ln -sfn failed (%d) for %s" exit path)))
+              (error "sudo ln -sfnT failed (%d) for %s" exit path)))
         (delete-file path)
         (make-symbolic-link target path))
       'updated)

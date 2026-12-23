@@ -303,10 +303,10 @@ backend when supported."
         (arch-upgrade-batch names)
       (arch-upgrade-packages names))))
 
-(defun arch-upgrade--partition-installed (names backend)
-  "Return (INSTALLED-NAMES . MISSING-NAMES) for NAMES on BACKEND."
+(defun arch-upgrade--partition-installed (names packages)
+  "Return (INSTALLED-NAMES . MISSING-NAMES) from installed PACKAGES."
   (let ((installed (map-into (seq-map (lambda (pkg) (cons (arch-pkg-name pkg) t))
-                                      (funcall (arch-backend-list-fn backend)))
+                                      packages)
                              '(hash-table :test equal)))
         (present nil)
         (missing nil))
@@ -327,7 +327,8 @@ backend provides `install-batch-fn', otherwise runs a `hitl-plan'."
   (let* ((names (or (arch-upgrade--names (or packages arch-upgrade-packages-list))
                     (user-error "No packages configured")))
          (backend (arch--default-backend))
-         (parts (arch-upgrade--partition-installed names backend))
+         (parts (arch-upgrade--partition-installed
+                 names (funcall (arch-backend-list-fn backend))))
          (missing (cdr parts))
          (host arch-host)
          (backend-name arch-default-backend))
@@ -386,7 +387,7 @@ if available, otherwise falls back to `arch-upgrade-packages'."
                     (user-error "No upgrade packages configured")))
          (backend (arch--default-backend))
          (installed (funcall (arch-backend-list-fn backend)))
-         (parts (arch-upgrade--partition-installed names backend))
+         (parts (arch-upgrade--partition-installed names installed))
          (missing (cdr parts))
          (foreign (when-let* ((fn (arch-backend-foreign-fn backend))) (funcall fn)))
          (aur-backend (arch--aur-backend))

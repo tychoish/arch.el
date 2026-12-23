@@ -352,7 +352,13 @@ to attach it to the shared listener, or use =M-x arch-mcp-start= explicitly:
 - ~arch_elp_list~ / ~arch_elp_package_info~: Inspect ELPA catalog entries, versions, dependencies, and =.elpaish-commit= tracking state.
 - ~arch_elp_clean_stale~: Find or prune older duplicate package directories under =package-user-dir=.
 - ~arch_elp_refresh_quickstart~: Refresh load paths and regenerate the optimized =package-quickstart= file.
-- ~arch_list_packages~ / ~arch_package_info~: Read-only queries across registered OS package backends (~pacman~, ~yay~, ~apt~).
+- ~arch_list_packages~ / ~arch_package_info~: Read-only queries across registered OS package backends. Queries for ~pacman~, ~yay~, and ~apt~ run as asynchronous subprocesses. Custom backends use a batch Emacs worker.
+
+To query a custom backend through MCP, set the backend's ~:worker-feature~
+slot to a feature on ~load-path~. The feature must register the backend under
+the same name and load its required settings when required from ~emacs -Q~.
+The worker receives the requested host through ~arch-host~. It does not load
+the host Emacs init file or inherit live Lisp state.
 
 * API Reference
 :PROPERTIES:

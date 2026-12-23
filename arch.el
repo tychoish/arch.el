@@ -80,7 +80,8 @@
   abs-rebuild-fn  ; (fn pkg-name) — rebuild from existing source clone; nil = unsupported
   depgraph-fn     ; (fn) → arch-depgraph; nil = unsupported
   sync-fn
-  daemon-restarts-fn) ; (fn &optional upgraded-pkgs) → list of restart plists; nil = unsupported
+  daemon-restarts-fn ; (fn &optional upgraded-pkgs) → list of restart plists; nil = unsupported
+  worker-feature) ; feature that configures and registers this backend in batch Emacs
 
 (defvar arch--backends (make-hash-table :test #'equal)
   "Registry of arch backends keyed by name string.")

@@ -727,5 +727,48 @@
         (delete-directory seen-staging t))
       (delete-directory hitl-plan-directory t))))
 
+(ert-deftest arch-elp-bootstrap-test-refresh-callback-fanout ()
+  (dolist (quickstart '(nil t))
+    (let* ((process-var (if quickstart 'arch-elp--quickstart-process
+                          'arch-elp--refresh-archives-process))
+           (callbacks-var (if quickstart 'arch-elp--quickstart-callbacks
+                            'arch-elp--refresh-archives-callbacks))
+           (sentinel (if quickstart #'arch-elp--quickstart-sentinel
+                       #'arch-elp--refresh-archives-sentinel))
+           (buffer (generate-new-buffer " *arch-refresh-test*"))
+           (calls nil))
+      (unwind-protect
+          (cl-letf (((symbol-value process-var) 'refresh)
+                    ((symbol-value callbacks-var)
+                     (list (lambda (&rest args) (push args calls))
+                           (lambda (&rest _) (error "broken callback"))))
+                    ((symbol-function 'process-live-p) (lambda (_) nil))
+                    ((symbol-function 'process-exit-status) (lambda (_) 1))
+                    ((symbol-function 'process-buffer) (lambda (_) buffer)))
+            (funcall sentinel 'refresh "failed")
+            (funcall sentinel 'refresh "failed again")
+            (should (= 1 (length calls)))
+            (should (stringp (caar calls)))
+            (should-not (symbol-value callbacks-var)))
+        (kill-buffer buffer)))))
+
+(ert-deftest arch-elp-bootstrap-test-refresh-launch-failure-clears-waiters ()
+  (let ((noninteractive nil)
+        (arch-elp--quickstart-process nil)
+        (arch-elp--quickstart-callbacks nil)
+        (arch-elp--refresh-archives-process nil)
+        (arch-elp--refresh-archives-callbacks nil)
+        (calls nil))
+    (cl-letf (((symbol-function 'arch-elp-sync-package-load-paths) #'ignore)
+              ((symbol-function 'make-process)
+               (lambda (&rest _) (error "launch failed"))))
+      (should-not (arch-elp-refresh-package-quickstart-async
+                   t (lambda (&rest args) (push args calls))))
+      (should-not (arch-elp-refresh-archives-async
+                   (lambda (&rest args) (push args calls))))
+      (should-not arch-elp--quickstart-callbacks)
+      (should-not arch-elp--refresh-archives-callbacks)
+      (should (equal calls '(("launch failed") ("launch failed" nil)))))))
+
 (provide 'test-arch-elp-bootstrap)
 ;;; test-arch-elp-bootstrap.el ends here

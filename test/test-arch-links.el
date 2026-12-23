@@ -85,5 +85,67 @@
                                          :status))))))
       (delete-directory dir t))))
 
+
+(ert-deftest arch-links-test/stale-replacement-preconditions ()
+  (let* ((dir (make-temp-file "arch-links-test-" t))
+         (path (expand-file-name "link" dir))
+         (old (expand-file-name "old" dir))
+         (new (expand-file-name "new" dir))
+         (info (list :path path :target new :actual old :status 'wrong-target)))
+    (unwind-protect
+        (progn
+          (write-region "new" nil new)
+          (write-region "regular" nil path)
+          (should-error (arch-links--apply-link info t) :type 'user-error)
+          (with-temp-buffer
+            (insert-file-contents path)
+            (should (equal (buffer-string) "regular")))
+          (delete-file path)
+          (should-error (arch-links--apply-link info t) :type 'user-error)
+          (make-symbolic-link new path)
+          (should (eq 'skipped (arch-links--apply-link info t)))
+          (delete-file path)
+          ;; A dangling old link still names the reviewed destination.
+          (make-symbolic-link old path)
+          (should (eq 'updated (arch-links--apply-link info t)))
+          (should (equal new (file-symlink-p path))))
+      (delete-directory dir t))))
+
+
+(ert-deftest arch-links-test/ignore-prefix-compares-expanded-strings ()
+  (cl-letf (((symbol-function 'system-name) (lambda () "fixture-host")))
+    (should (arch-links--prefix-match-p "/tmp/fixture-host/cache2/entry"
+                                       '("/tmp/{{hostname}}/cache")))
+    (should-not (arch-links--prefix-match-p "/tmp/fixture-host/cache2/entry"
+                                           '("/tmp/{{hostname}}/cache/")))
+    (should (arch-links--prefix-match-p "/tmp/fixture-host/cache/entry"
+                                       '("/tmp/{{hostname}}/cache/")))))
+
+(ert-deftest arch-links-test/saved-plan-refuses-regular-file ()
+  (let* ((dir (make-temp-file "arch-links-plan-" t))
+         (hitl-plan-directory dir)
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (path (expand-file-name "link" dir))
+         (old (expand-file-name "old" dir))
+         (new (expand-file-name "new" dir))
+         (scope (arch-link-scope-create
+                 :name 'saved-plan
+                 :links (list (arch-link-def-create :path path :target new :update t)))))
+    (unwind-protect
+        (progn
+          (write-region "old" nil old)
+          (write-region "new" nil new)
+          (make-symbolic-link old path)
+          (let ((plan (arch-links-plan scope)))
+            (delete-file path)
+            (write-region "replacement" nil path)
+            (hitl-plan-execute plan)
+            (should (eq 'failed (hitl-plan-step-status (car (hitl-plan-steps plan)))))
+            (should-not (file-symlink-p path))
+            (with-temp-buffer
+              (insert-file-contents path)
+              (should (equal "replacement" (buffer-string))))))
+      (delete-directory dir t))))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here

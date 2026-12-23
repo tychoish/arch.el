@@ -292,6 +292,123 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                      name)))
                raw-names))))
 
+(defun arch-mcp--worker-result (name operation args)
+  "Run custom backend NAME's OPERATION with ARGS in a worker."
+  (let ((backend (arch-mcp--resolve-backend name)))
+    (pcase operation
+      ('list
+       (pcase-let ((`(,filter ,query ,limit) args))
+         (let* ((list-fn (or (and (equal filter "all")
+                                 (arch-backend-list-all-fn backend))
+                            (arch-backend-list-fn backend)))
+                (foreign-fn (arch-backend-foreign-fn backend))
+                (upgradeable-fn (arch-backend-upgradeable-fn backend)))
+           (unless list-fn
+             (user-error "Backend %s has no inventory query" name))
+           (arch-mcp--os-list-result
+            backend filter query limit (funcall list-fn)
+            (and foreign-fn (funcall foreign-fn))
+            (and upgradeable-fn (funcall upgradeable-fn))))))
+      ('info
+       (let* ((package (car args))
+              (info-fn (arch-backend-info-fn backend))
+              (info (and info-fn (funcall info-fn package))))
+         (unless info
+           (user-error "No package information found for %s (%s)" package name))
+         (list :package package :backend name
+               :info (arch-mcp--normalize-info-plist info)))))))
+
+(defun arch-mcp--worker-main (output feature name host operation args)
+  "Initialize FEATURE and write NAME's query outcome to OUTPUT.
+Bind `arch-host' to HOST while handling OPERATION with ARGS."
+  (let* ((arch-host host)
+         (outcome
+          (condition-case err
+              (progn
+                (require feature)
+                (list nil (arch-mcp--worker-result name operation args)))
+            (error (list (error-message-string err) nil)))))
+    (with-temp-file output
+      (let ((print-length nil)
+            (print-level nil))
+        (prin1 outcome (current-buffer))))))
+
+(defun arch-mcp--worker-complete (process output)
+  "Read the query outcome at OUTPUT from worker PROCESS."
+  (if (zerop (process-exit-status process))
+      (with-temp-buffer
+        (insert-file-contents output)
+        (read (current-buffer)))
+    (let ((buffer (process-buffer process)))
+      (list (format "Backend worker exited with status %s: %s"
+                    (process-exit-status process)
+                    (with-current-buffer buffer (string-trim (buffer-string))))
+            nil))))
+
+(defun arch-mcp--query-worker (backend host operation args done)
+  "Run BACKEND's OPERATION with ARGS on HOST in a fresh Emacs.
+Call DONE with (ERR RESULT) when the worker finishes or times out."
+  (let ((feature (arch-backend-worker-feature backend))
+        (name (arch-backend-name backend)))
+    (if (not (and feature (symbolp feature)))
+        (arch-mcp--defer-done
+         done (format "Backend %s requires a loadable :worker-feature" name) nil)
+      (let* ((worker-load-path
+              (seq-map (lambda (dir) (expand-file-name (or dir default-directory)))
+                       load-path))
+             (default-directory temporary-file-directory)
+             (output nil)
+             (buffer nil)
+             (process nil)
+             (timer nil)
+             (finished nil)
+             (finish
+              (lambda (&optional outcome)
+                (unless finished
+                  (setq finished t)
+                  (when (timerp timer) (cancel-timer timer))
+                  (when (process-live-p process) (delete-process process))
+                  (when output (ignore-errors (delete-file output)))
+                  (when (buffer-live-p buffer) (kill-buffer buffer))
+                  (when outcome (apply done outcome))))))
+        (condition-case err
+            (let ((print-length nil)
+                  (print-level nil))
+              (setq output (make-temp-file "arch-mcp-worker-"))
+              (setq buffer (generate-new-buffer " *arch-mcp-worker*"))
+              (setq process
+                    (make-process
+                     :name "arch-mcp-worker"
+                     :buffer buffer
+                     :noquery t
+                     :connection-type 'pipe
+                     :command
+                     (list (expand-file-name invocation-name invocation-directory)
+                           "-Q" "--batch" "--eval"
+                           (prin1-to-string
+                            `(progn
+                               (setq load-path ',worker-load-path)
+                               (require 'arch-mcp)
+                               (arch-mcp--worker-main
+                                ,output ',feature ,name ,host ',operation ',args))))
+                     :sentinel
+                     (lambda (worker _event)
+                       (when (and (not finished)
+                                  (memq (process-status worker) '(exit signal)))
+                         (funcall finish
+                                  (condition-case read-error
+                                      (arch-mcp--worker-complete worker output)
+                                    (error
+                                     (list (error-message-string read-error) nil))))))))
+              (setq timer
+                    (run-at-time 60 nil finish
+                                 (list (format "Backend %s query timed out" name) nil)))
+              (mcpkit-on-cancel finish)
+              process)
+          (error
+           (funcall finish)
+           (arch-mcp--defer-done done (error-message-string err) nil)))))))
+
 (defun arch-mcp--list-packages-async (backend host filter query limit done)
   "Query BACKEND on HOST asynchronously and deliver results to DONE."
   (let ((bname (arch-backend-name backend)))
@@ -314,45 +431,53 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
          (arch-mcp--run-async-map
           specs host
           (lambda (res)
-            (condition-case err
-                (let* ((pkgs-out (or (cddr (assq 'pkgs res)) ""))
-                       (sync-pkgs (if all-p
-                                      (arch--parse-search-output pkgs-out)
-                                    (arch--parse-installed-output pkgs-out)))
-                       (pkgs (if (and all-p (equal bname "yay"))
-                                 (let* ((sync-names
-                                         (map-into
-                                          (seq-map (lambda (p) (cons (arch-pkg-name p) t))
-                                                   sync-pkgs)
-                                          '(hash-table :test equal)))
-                                        (aur-out (or (cddr (assq 'aur res)) ""))
-                                        (aur-names (seq-filter #'identity
-                                                               (split-string aur-out "\n" t))))
-                                   (append
-                                    sync-pkgs
-                                    (thread-last aur-names
-                                      (seq-remove (lambda (n) (map-elt sync-names n)))
-                                      (seq-map (lambda (n)
-                                                 (arch-pkg--make :name n
-                                                                 :version "<aur>"
-                                                                 :repo "aur"
-                                                                 :description ""
-                                                                 :installed-p nil))))))
-                               sync-pkgs))
-                       (foreign-ht (arch-mcp--name-set-from-output
-                                    (cddr (assq 'foreign res))))
-                       (upgrade-out (concat (or (cddr (assq 'upgrades res)) "")
-                                            "\n"
-                                            (or (cddr (assq 'aur-upgrades res)) "")))
-                       (upgrade-ht
-                        (map-into
-                         (seq-map (lambda (e) (cons (plist-get e :name) t))
-                                  (arch--parse-upgrade-lines upgrade-out))
-                         '(hash-table :test equal))))
-                  (funcall done nil
-                           (arch-mcp--os-list-result backend filter query limit
-                                                     pkgs foreign-ht upgrade-ht)))
-              (error (funcall done (error-message-string err) nil)))))))
+            (apply done
+                   (condition-case err
+                       (let* ((pkgs-entry (cdr (assq 'pkgs res)))
+			      (code (car pkgs-entry))
+			      (pkgs-out (or (cdr pkgs-entry) ""))
+			      (_ (unless (eql code 0)
+				   (error "pacman inventory failed (exit %s)%s"
+					  code
+					  (if (string-blank-p pkgs-out)
+					      ""
+					    (concat ": " (string-trim pkgs-out))))))
+			      (sync-pkgs (if all-p
+					     (arch--parse-search-output pkgs-out)
+					   (arch--parse-installed-output pkgs-out)))
+			      (pkgs (if (and all-p (equal bname "yay"))
+					(let* ((sync-names
+						(map-into
+						 (seq-map (lambda (p) (cons (arch-pkg-name p) t))
+							  sync-pkgs)
+						 '(hash-table :test equal)))
+                                               (aur-out (or (cddr (assq 'aur res)) ""))
+                                               (aur-names (seq-filter #'identity
+								      (split-string aur-out "\n" t))))
+					  (append
+					   sync-pkgs
+					   (thread-last aur-names
+							(seq-remove (lambda (n) (map-elt sync-names n)))
+							(seq-map (lambda (n)
+								   (arch-pkg--make :name n
+										   :version "<aur>"
+										   :repo "aur"
+										   :description ""
+										   :installed-p nil))))))
+				      sync-pkgs))
+			      (foreign-ht (arch-mcp--name-set-from-output
+					   (cddr (assq 'foreign res))))
+			      (upgrade-out (concat (or (cddr (assq 'upgrades res)) "")
+						   "\n"
+						   (or (cddr (assq 'aur-upgrades res)) "")))
+			      (upgrade-ht
+                               (map-into
+				(seq-map (lambda (e) (cons (plist-get e :name) t))
+					 (arch--parse-upgrade-lines upgrade-out))
+				'(hash-table :test equal))))
+                         (list nil (arch-mcp--os-list-result backend filter query limit
+                                                             pkgs foreign-ht upgrade-ht)))
+                     (error (list (error-message-string err) nil))))))))
       ("apt"
        (let* ((all-p (equal filter "all"))
               (specs (delq nil
@@ -366,60 +491,47 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
          (arch-mcp--run-async-map
           specs host
           (lambda (res)
-            (condition-case err
-                (let* ((inst-entry (cdr (assq 'installed res)))
-                       (_ (unless (and (integerp (car inst-entry)) (zerop (car inst-entry)))
-                            (error "Debian query failed: dpkg-query (exit %s)" (car inst-entry))))
-                       (installed (arch-debian--parse-installed (cdr inst-entry)))
-                       (pkgs (if all-p
-                                 (let ((inst-ht (map-into
-                                                 (seq-map (lambda (p) (cons (arch-pkg-name p) p))
-                                                          installed)
-                                                 '(hash-table :test equal)))
-                                       (avail-ht (make-hash-table :test #'equal))
-                                       (avail-out (or (cddr (assq 'avail res)) "")))
-                                   (seq-do
-                                    (lambda (md)
-                                      (when-let* ((name (plist-get md 'name)))
-                                        (setf (map-elt avail-ht name)
-                                              (or (map-elt inst-ht name)
-                                                  (arch-pkg--make
-                                                   :name name :repo "apt"
-                                                   :version (plist-get md 'version)
-                                                   :description (plist-get md 'description))))))
-                                    (arch-debian--parse-control avail-out))
-                                   (map-do (lambda (name pkg) (setf (map-elt avail-ht name) pkg))
-                                           inst-ht)
-                                   (map-values avail-ht))
-                               installed))
-                       (raw-upgrades (arch-debian--parse-dist-upgrade
-                                      (or (cddr (assq 'upgrades res)) "")))
-                       (norm-names (arch-mcp--apt-normalize-upgrade-names
-                                    installed
-                                    (mapcar (lambda (r) (plist-get r :name)) raw-upgrades)
-                                    (cddr (assq 'arch res))))
-                       (upgrade-ht (map-into
-                                    (seq-map (lambda (name) (cons name t)) norm-names)
-                                    '(hash-table :test equal)))
-                       (foreign-ht (make-hash-table :test #'equal)))
-                  (funcall done nil
-                           (arch-mcp--os-list-result backend filter query limit
-                                                     pkgs foreign-ht upgrade-ht)))
-              (error (funcall done (error-message-string err) nil)))))))
-      (_
-       (arch-mcp--defer
-        (lambda ()
-          (let* ((arch-host host)
-                 (pkgs (if (and (equal filter "all") (arch-backend-list-all-fn backend))
-                           (funcall (arch-backend-list-all-fn backend))
-                         (funcall (arch-backend-list-fn backend))))
-                 (foreign-ht (when-let* ((fn (arch-backend-foreign-fn backend)))
-                               (funcall fn)))
-                 (upgrade-ht (when-let* ((fn (arch-backend-upgradeable-fn backend)))
-                               (funcall fn))))
-            (arch-mcp--os-list-result backend filter query limit
-                                      pkgs foreign-ht upgrade-ht)))
-        done)))))
+            (apply done
+                   (condition-case err
+                       (let* ((inst-entry (cdr (assq 'installed res)))
+			      (_ (unless (and (integerp (car inst-entry)) (zerop (car inst-entry)))
+				   (error "Debian query failed: dpkg-query (exit %s)" (car inst-entry))))
+			      (installed (arch-debian--parse-installed (cdr inst-entry)))
+			      (pkgs (if all-p
+					(let ((inst-ht (map-into
+							(seq-map (lambda (p) (cons (arch-pkg-name p) p))
+								 installed)
+							'(hash-table :test equal)))
+					      (avail-ht (make-hash-table :test #'equal))
+					      (avail-out (or (cddr (assq 'avail res)) "")))
+					  (seq-do
+					   (lambda (md)
+					     (when-let* ((name (plist-get md 'name)))
+                                               (setf (map-elt avail-ht name)
+						     (or (map-elt inst-ht name)
+							 (arch-pkg--make
+							  :name name :repo "apt"
+							  :version (plist-get md 'version)
+							  :description (plist-get md 'description))))))
+					   (arch-debian--parse-control avail-out))
+					  (map-do (lambda (name pkg) (setf (map-elt avail-ht name) pkg))
+						  inst-ht)
+					  (map-values avail-ht))
+				      installed))
+			      (raw-upgrades (arch-debian--parse-dist-upgrade
+					     (or (cddr (assq 'upgrades res)) "")))
+			      (norm-names (arch-mcp--apt-normalize-upgrade-names
+					   installed
+					   (mapcar (lambda (r) (plist-get r :name)) raw-upgrades)
+					   (cddr (assq 'arch res))))
+			      (upgrade-ht (map-into
+					   (seq-map (lambda (name) (cons name t)) norm-names)
+					   '(hash-table :test equal)))
+			      (foreign-ht (make-hash-table :test #'equal)))
+                         (list nil (arch-mcp--os-list-result backend filter query limit
+                                                             pkgs foreign-ht upgrade-ht)))
+                     (error (list (error-message-string err) nil))))))))
+      (_ (arch-mcp--query-worker backend host 'list (list filter query limit) done)))))
 
 (defun arch-mcp--package-info-async (backend host pkg-name done)
   "Fetch info for PKG-NAME from BACKEND on HOST asynchronously via DONE."
@@ -460,19 +572,7 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                      (not (string-empty-p (string-trim (or out "")))))
                 (funcall finish (car (arch-debian--parse-control out)))
               (funcall finish nil))))))
-      (_
-       (arch-mcp--defer
-        (lambda ()
-          (let* ((arch-host host)
-                 (info-fn (arch-backend-info-fn backend))
-                 (info (and info-fn (funcall info-fn pkg-name))))
-            (unless info
-              (user-error "No package information found for %s (%s)"
-                          pkg-name bname))
-            (list :package pkg-name
-                  :backend bname
-                  :info (arch-mcp--normalize-info-plist info))))
-        done)))))
+      (_ (arch-mcp--query-worker backend host 'info (list pkg-name) done)))))
 
 (mcpkit-register-tool 'arch_elp_upgrade 'arch
   :async t

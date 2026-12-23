@@ -763,42 +763,48 @@ Each is called with (ERR REFRESHED).")
                    (arch-elp--ensure-quickstart-advice)
                    (package-quickstart-refresh)))))
 
+(defun arch-elp--notify-refresh-callbacks (callbacks &rest args)
+  "Deliver ARGS to every waiting refresh CALLBACKS entry in request order."
+  (dolist (callback (nreverse callbacks))
+    (condition-case err
+        (apply callback args)
+      ((error quit)
+       (message "[arch-elp] Refresh callback failed: %s"
+                (error-message-string err))))))
+
 (defun arch-elp--quickstart-sentinel (process _event)
   "Finish an asynchronous quickstart refresh when PROCESS exits."
-  (unless (process-live-p process)
+  (when (and (eq process arch-elp--quickstart-process)
+             (not (process-live-p process)))
     (setq arch-elp--quickstart-process nil)
-    (let ((callbacks (prog1 (nreverse arch-elp--quickstart-callbacks)
+    (let ((callbacks (prog1 arch-elp--quickstart-callbacks
                        (setq arch-elp--quickstart-callbacks nil)))
           (ok (zerop (process-exit-status process)))
           (err nil))
       (if ok
           (progn
             (setq arch-elp-quickstart-rebuild-needed nil)
-            (arch-elp--native-compile-quickstart)
+            (condition-case compile-error
+                (arch-elp--native-compile-quickstart)
+              (error
+               (message "[arch-elp] Quickstart compilation failed: %s"
+                        (error-message-string compile-error))))
             (message "[arch-elp] package quickstart refreshed"))
         (setq err (format "package quickstart refresh failed (see %s)"
                           (buffer-name (process-buffer process))))
         (message "[arch-elp] %s" err))
-      (dolist (cb callbacks)
-        (funcall cb err ok)))))
+      (arch-elp--notify-refresh-callbacks callbacks err ok))))
 
 ;;;###autoload
 (defun arch-elp-refresh-package-quickstart-async (&optional force callback)
   "Regenerate `package-quickstart-file' in a batch subprocess.
 Do nothing unless the quickstart file is stale or FORCE is non-nil.
-Noninteractive sessions refresh synchronously.  When CALLBACK is non-nil,
-invoke it with (ERR REFRESHED).  Return the subprocess, the
-already-running one, or nil when nothing was started."
+When CALLBACK is non-nil, invoke it with (ERR REFRESHED).  Return the
+subprocess, the already-running one, or nil when nothing was started."
   (interactive "P")
   (setq arch-elp--quickstart-refresh-timer nil)
   (cond
-   (noninteractive
-    (condition-case err
-        (let ((refreshed (arch-elp-refresh-package-quickstart force)))
-          (when callback (funcall callback nil refreshed)))
-      (error (when callback (funcall callback (error-message-string err) nil))))
-    nil)
-   ((process-live-p arch-elp--quickstart-process)
+   (arch-elp--quickstart-process
     (when callback (push callback arch-elp--quickstart-callbacks))
     arch-elp--quickstart-process)
    ((or force (arch-elp-package-quickstart-stale-p))
@@ -806,13 +812,20 @@ already-running one, or nil when nothing was started."
     (arch-elp-sync-package-load-paths)
     (when callback (push callback arch-elp--quickstart-callbacks))
     (message "[arch-elp] refreshing package quickstart in the background")
-    (setq arch-elp--quickstart-process
-          (make-process :name "arch-elp-quickstart"
-                        :buffer (get-buffer-create " *arch-elp-quickstart*")
-                        :command (arch-elp--quickstart-command)
-                        :connection-type 'pipe
-                        :noquery t
-                        :sentinel #'arch-elp--quickstart-sentinel)))
+    (condition-case err
+        (setq arch-elp--quickstart-process
+              (make-process :name "arch-elp-quickstart"
+                            :buffer (get-buffer-create " *arch-elp-quickstart*")
+                            :command (arch-elp--quickstart-command)
+                            :connection-type 'pipe
+                            :noquery t
+                            :sentinel #'arch-elp--quickstart-sentinel))
+      (error
+       (arch-elp--notify-refresh-callbacks
+        (prog1 arch-elp--quickstart-callbacks
+          (setq arch-elp--quickstart-callbacks nil))
+        (error-message-string err) nil)
+       nil)))
    (t
     (when callback (funcall callback nil nil))
     nil)))
@@ -1368,9 +1381,10 @@ Each is called with (ERR).")
 
 (defun arch-elp--refresh-archives-sentinel (process _event)
   "Finish an asynchronous archive refresh when PROCESS exits."
-  (unless (process-live-p process)
+  (when (and (eq process arch-elp--refresh-archives-process)
+             (not (process-live-p process)))
     (setq arch-elp--refresh-archives-process nil)
-    (let ((callbacks (prog1 (nreverse arch-elp--refresh-archives-callbacks)
+    (let ((callbacks (prog1 arch-elp--refresh-archives-callbacks
                        (setq arch-elp--refresh-archives-callbacks nil)))
           (err (unless (zerop (process-exit-status process))
                  (format "package archive refresh failed (see %s)"
@@ -1381,8 +1395,7 @@ Each is called with (ERR).")
               (require 'package)
               (package-read-all-archive-contents))
           (error (setq err (error-message-string read-err)))))
-      (dolist (cb callbacks)
-        (funcall cb err)))))
+      (arch-elp--notify-refresh-callbacks callbacks err))))
 
 (defun arch-elp-refresh-archives-async (callback)
   "Refresh ELPA archive contents in a batch subprocess and call CALLBACK.
@@ -1390,15 +1403,21 @@ CALLBACK is invoked with (ERR), where ERR is nil on success or an error
 message string on failure.  Reuses an in-flight refresh process."
   (when callback
     (push callback arch-elp--refresh-archives-callbacks))
-  (if (process-live-p arch-elp--refresh-archives-process)
-      arch-elp--refresh-archives-process
-    (setq arch-elp--refresh-archives-process
-          (make-process :name "arch-elp-refresh-archives"
-                        :buffer (get-buffer-create " *arch-elp-refresh-archives*")
-                        :command (arch-elp--refresh-archives-command)
-                        :connection-type 'pipe
-                        :noquery t
-                        :sentinel #'arch-elp--refresh-archives-sentinel))))
+  (or arch-elp--refresh-archives-process
+      (condition-case err
+          (setq arch-elp--refresh-archives-process
+                (make-process :name "arch-elp-refresh-archives"
+                              :buffer (get-buffer-create " *arch-elp-refresh-archives*")
+                              :command (arch-elp--refresh-archives-command)
+                              :connection-type 'pipe
+                              :noquery t
+                              :sentinel #'arch-elp--refresh-archives-sentinel))
+        (error
+         (arch-elp--notify-refresh-callbacks
+          (prog1 arch-elp--refresh-archives-callbacks
+            (setq arch-elp--refresh-archives-callbacks nil))
+          (error-message-string err))
+         nil))))
 
 (defun arch-elp--ensure-archives-initialized (refresh &optional action)
   "Initialize `package.el' and refresh archives for ACTION when REFRESH or empty."

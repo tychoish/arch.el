@@ -269,6 +269,7 @@
         (arch-aur-backend "mock-aur")
         (installed-batch nil)
         (upgraded-aur nil)
+        (inventory-reads 0)
         (arch--backends (make-hash-table :test #'equal)))
     (setf (map-elt arch--backends "mock-batch")
           (arch-backend--make
@@ -292,13 +293,16 @@
       (setf (map-elt arch--backends "mock-batch")
             (arch-backend--make
              :name "mock-batch"
-             :list-fn (lambda () (list (arch-pkg--make :name "pkg-a" :installed-p t)
+             :list-fn (lambda ()
+                        (setq inventory-reads (1+ inventory-reads))
+                        (list (arch-pkg--make :name "pkg-a" :installed-p t)
                                        (arch-pkg--make :name "aur-x" :installed-p t :aur-p t)))
              :install-batch-fn (lambda (names) (setq installed-batch names))
              :foreign-fn (lambda () (let ((ht (make-hash-table :test #'equal)))
                                       (setf (map-elt ht "aur-x") t)
                                       ht))))
       (arch-upgrade-group 'aur-list t)
+      (should (= 1 inventory-reads))
       (should (equal installed-batch '("pkg-a")))
       (should (equal upgraded-aur '(upgrade "aur-x"))))))
 

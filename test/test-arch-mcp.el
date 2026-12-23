@@ -236,29 +236,67 @@ Asserts that the handler returns before invoking its completion callback."
       (should-error (arch-mcp-test--call 'arch_elp_refresh_quickstart nil)
                     :type 'error))))
 
-(ert-deftest arch-mcp-test-os-list-and-package-info ()
-  "`arch_list_packages' and `arch_package_info' query mocked backends."
-  (let* ((arch--backends (make-hash-table :test #'equal))
-         (arch-default-backend "mock")
-         (pkg-a (arch-pkg--make :name "ripgrep" :version "14.1.0" :repo "extra"
-                                :description "fast grep" :installed-p t))
-         (pkg-b (arch-pkg--make :name "custom-bin" :version "0.1" :repo "aur"
-                                :description "local" :installed-p t :aur-p t :upgradeable-p t)))
+(ert-deftest arch-mcp-test-os-backend-missing-worker-feature ()
+  (let ((arch--backends (make-hash-table :test #'equal))
+        (arch-default-backend "mock")
+        (called nil))
     (arch-register-backend
      (arch-backend--make
       :name "mock"
-      :list-fn (lambda () (list pkg-a pkg-b))
-      :info-fn (lambda (name)
-                 (when (equal name "ripgrep")
-                   '(name "ripgrep" version "14.1.0" depends ("pcre2"))))))
-    (let ((foreign (arch-mcp-test--call 'arch_list_packages '(:filter "foreign"))))
-      (should (equal (plist-get foreign :backend) "mock"))
-      (should (= (plist-get foreign :total) 1))
-      (should (equal (plist-get (aref (plist-get foreign :packages) 0) :name) "custom-bin")))
-    (let ((info (arch-mcp-test--call 'arch_package_info '(:package "ripgrep"))))
-      (should (equal (plist-get info :package) "ripgrep"))
-      (should (equal (plist-get (plist-get info :info) :version) "14.1.0"))
-      (should (equal (plist-get (plist-get info :info) :depends) ["pcre2"])))))
+      :list-fn (lambda () (setq called t))
+      :info-fn (lambda (_name) (setq called t))))
+    (should-error (arch-mcp-test--call 'arch_list_packages '(:filter "foreign")))
+    (should-error (arch-mcp-test--call 'arch_package_info '(:package "ripgrep")))
+    (should-not called)))
+
+(ert-deftest arch-mcp-test-os-custom-backend-runs-in-worker ()
+  (let* ((dir (make-temp-file "arch-worker-feature-" t))
+         (load-path (cons dir load-path))
+         (arch--backends (make-hash-table :test #'equal))
+         (arch-default-backend "worker-test")
+         (host "/ssh:example:/")
+         (called nil))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "arch-worker-test.el" dir)
+            (insert
+             ";;; arch-worker-test.el --- Worker test fixture -*- lexical-binding: t; -*-\n")
+            (prin1
+             '(let ((package "worker-package"))
+                (arch-register-backend
+                 (arch-backend--make
+                  :name "worker-test"
+                  :list-fn (lambda () (list (arch-pkg--make :name package
+                                                          :description arch-host)))
+                  :info-fn (lambda (name)
+                             (when (equal name package)
+                               (list 'pid (emacs-pid) 'host arch-host))))))
+             (current-buffer))
+            (prin1 '(provide 'arch-worker-test) (current-buffer)))
+          (arch-register-backend
+           (arch-backend--make
+            :name "worker-test"
+            :worker-feature 'arch-worker-test
+            :list-fn (lambda () (setq called t))
+            :info-fn (lambda (_) (setq called t))))
+          (let* ((result (arch-mcp-test--call
+                          'arch_list_packages (list :host host :query "worker")))
+                 (package (aref (plist-get result :packages) 0)))
+            (should (equal "worker-test" (plist-get result :backend)))
+            (should (equal "worker-package" (plist-get package :name)))
+            (should (equal host (plist-get package :description))))
+          (let* ((result (arch-mcp-test--call
+                          'arch_package_info (list :host host :package "worker-package")))
+                 (info (plist-get result :info)))
+            (should (integerp (plist-get info :pid)))
+            (should (/= (emacs-pid) (plist-get info :pid)))
+            (should (equal host (plist-get info :host))))
+          (should-error (arch-mcp-test--call 'arch_package_info '(:package "unknown")))
+          (setf (arch-backend-worker-feature (map-elt arch--backends "worker-test"))
+                'arch-worker-test-missing)
+          (should-error (arch-mcp-test--call 'arch_list_packages))
+          (should-not called))
+      (delete-directory dir t))))
 
 (ert-deftest arch-mcp-test-os-pacman-and-apt-use-run-async ()
   "`arch_list_packages' and `arch_package_info' use `arch--run-async' for real backends."
@@ -309,6 +347,97 @@ Asserts that the handler returns before invoking its completion callback."
         (should (equal (plist-get ainfo :backend) "apt"))
         (should (equal (plist-get (plist-get ainfo :info) :version) "2.0")))
       (should commands))))
+
+
+(ert-deftest arch-mcp-test-pacman-primary-inventory-status ()
+  (dolist (code '(1 0))
+    (let ((backend (arch-backend--make :name "pacman"))
+          (completion nil))
+      (cl-letf (((symbol-function 'arch-mcp--run-async-map)
+                 (lambda (_specs _host done)
+                   (funcall done `((pkgs ,code . ,(if (zerop code) "" "db failed"))
+                                   (upgrades 1 . ""))))))
+        (arch-mcp--list-packages-async
+         backend "host" "installed" nil 10
+         (lambda (&rest args) (push args completion))))
+      (should (= 1 (length completion)))
+      (pcase-let ((`((,err ,result)) completion))
+        (if (zerop code)
+            (progn
+              (should-not err)
+              (should (= 0 (plist-get result :total))))
+          (should (string-match-p "db failed" err))
+          (should-not result))))))
+
+
+(ert-deftest arch-mcp-test-worker-cleanup-on-failure-and-cancel ()
+  (dolist (ending '(launch-error read-error timeout cancel))
+    (let* ((temporary-file-directory (make-temp-file "arch-worker-test-" t))
+           (default-directory temporary-file-directory)
+           (backend (arch-backend--make :name "test" :worker-feature 'test))
+           (process-live t)
+           (worker-buffer nil)
+           (sentinel nil)
+           (timer-call nil)
+           (canceller nil)
+           (completion nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'make-process)
+                     (lambda (&rest args)
+                       (setq worker-buffer (plist-get args :buffer))
+                       (setq sentinel (plist-get args :sentinel))
+                       (if (eq ending 'launch-error)
+                           (error "worker launch failed")
+                         'worker)))
+                    ((symbol-function 'process-live-p)
+                     (lambda (p) (and (eq p 'worker) process-live)))
+                    ((symbol-function 'delete-process)
+                     (lambda (_) (setq process-live nil)))
+                    ((symbol-function 'process-status) (lambda (_) 'exit))
+                    ((symbol-function 'process-exit-status) (lambda (_) 0))
+                    ((symbol-function 'mcpkit-on-cancel)
+                     (lambda (fn) (setq canceller fn)))
+                    ((symbol-function 'run-at-time)
+                     (lambda (_time _repeat fn &rest args)
+                       (setq timer-call (lambda () (apply fn args)))
+                       nil)))
+            (arch-mcp--query-worker
+             backend nil 'info '("pkg")
+             (lambda (&rest outcome) (push outcome completion)))
+            (pcase ending
+              ('launch-error (funcall timer-call))
+              ('read-error
+               (setq process-live nil)
+               (funcall sentinel 'worker "finished"))
+              ('timeout (funcall timer-call))
+              ('cancel (funcall canceller)))
+            (unless (eq ending 'launch-error)
+              (should-not process-live)
+              (funcall sentinel 'worker "duplicate notification"))
+            (should-not (buffer-live-p worker-buffer))
+            (should-not (directory-files temporary-file-directory nil "^arch-mcp-worker-"))
+            (if (eq ending 'cancel)
+                (should-not completion)
+              (should (= 1 (length completion)))
+              (should (stringp (caar completion)))
+              (should-not (cadar completion))))
+        (delete-directory temporary-file-directory t)))))
+
+(ert-deftest arch-mcp-test-os-list-consumer-error-delivers-once ()
+  (dolist (name '("pacman" "apt"))
+    (let ((calls 0)
+          (backend (arch-backend--make :name name)))
+      (cl-letf (((symbol-function 'arch-mcp--run-async-map)
+                 (lambda (_specs _host callback)
+                   (funcall callback '((pkgs 0 . "") (installed 0 . ""))))))
+        (should-error
+         (arch-mcp--list-packages-async
+          backend "host" "installed" nil 10
+          (lambda (err _result)
+            (setq calls (1+ calls))
+            (should-not err)
+            (error "consumer failed")))))
+      (should (= 1 calls)))))
 
 (provide 'test-arch-mcp)
 ;;; test-arch-mcp.el ends here
