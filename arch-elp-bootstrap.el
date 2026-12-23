@@ -1966,6 +1966,7 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
             (if (eq status :failed)
                 (error "%s" (or (plist-get res :error) "Repository build failed"))
               t))
+        (require 'sprite-future)
         (let ((rem (seq-count (lambda (s) (eq (hitl-plan-step-status s) 'pending))
                               (hitl-plan-steps plan))))
           (arch-elp--plan-ensure-targets plan session rem))

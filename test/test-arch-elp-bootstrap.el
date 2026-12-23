@@ -13,6 +13,7 @@
 (require 'test-helper)
 (require 'arch-elp-bootstrap)
 
+(declare-function sprite-future--make "sprite-future" (&rest args))
 (declare-function elpaish-install--package-quickstart-refresh-optimize "elpaish-install" (orig-fn &rest args))
 
 (ert-deftest arch-elp-bootstrap-test-register-packages-and-groups ()
@@ -702,15 +703,12 @@
                   ((symbol-function 'arch-elp--ensure-recipes-loaded) #'ignore)
                   ((symbol-function 'arch-elp--resolve-recipe) (lambda (_) 'fake-recipe))
                   ((symbol-function 'arch-elp--repo-clean-hash) (lambda (_) "abc"))
-                  ((symbol-function 'sprite-future-p) (lambda (x) (eq (car-safe x) :fake-fut)))
-                  ((symbol-function 'sprite-future-then)
-                   (lambda (fut on-resolve &optional _on-reject)
-                     (funcall on-resolve '(:status :failed :stage :preflight :error "lint error"))
-                     fut))
                   ((symbol-function 'elpaish-async-build-package-in-sprite)
                    (lambda (_rec &rest args)
                      (setq seen-staging (plist-get args :staging-dir))
-                     '(:fake-fut t)))
+                     (sprite-future--make
+                      :state :resolved
+                      :value '(:status :failed :stage :preflight :error "lint error"))))
                   ((symbol-function 'hitl-plan-complete-step)
                    (lambda (_p _id st msg &rest _)
                      (setq completed-status st
