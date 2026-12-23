@@ -49,12 +49,12 @@ Asserts that the handler returns before invoking its completion callback."
   (let* ((svc (mcpkit-get-service 'arch))
          (names (sort (map-keys (mcpkit-service-tools svc)) #'string<))
          (svcs (list (cons svc 'namespace))))
-    (should (equal names '("arch_elpa_clean_stale"
-                           "arch_elpa_install"
-                           "arch_elpa_list"
-                           "arch_elpa_package_info"
-                           "arch_elpa_refresh_quickstart"
-                           "arch_elpa_upgrade"
+    (should (equal names '("arch_elp_clean_stale"
+                           "arch_elp_install"
+                           "arch_elp_list"
+                           "arch_elp_package_info"
+                           "arch_elp_refresh_quickstart"
+                           "arch_elp_upgrade"
                            "arch_list_packages"
                            "arch_package_info")))
     (dolist (name names)
@@ -62,21 +62,21 @@ Asserts that the handler returns before invoking its completion callback."
         (should (mcpkit-tool-async tool))
         (should-not (mcpkit-tool-blocking tool))))
     (should (equal (cdr (assoc "elpaish_upgrade" mcpkit-tool-aliases))
-                   "arch__arch_elpa_upgrade"))
+                   "arch__arch_elp_upgrade"))
     (should (equal (mcpkit-resolve-tool-name "elpaish_upgrade" svcs)
-                   "arch__arch_elpa_upgrade"))
+                   "arch__arch_elp_upgrade"))
     (should (equal (mcpkit-resolve-tool-name "elpaish__elpaish_upgrade" svcs)
-                   "arch__arch_elpa_upgrade"))))
+                   "arch__arch_elp_upgrade"))))
 
 (ert-deftest arch-mcp-test-elpa-upgrade-delegates ()
-  "`arch_elpa_upgrade' defaults to `:all t', forces `:async t', and forwards args."
+  "`arch_elp_upgrade' defaults to `:all t', forces `:async t', and forwards args."
   (let (seen)
-    (cl-letf (((symbol-function 'arch-elpa-ops-upgrade)
+    (cl-letf (((symbol-function 'arch-elp-ops-upgrade)
                (lambda (&rest args) (setq seen args) (list :status "started"))))
-      (arch-mcp-test--call 'arch_elpa_upgrade nil)
+      (arch-mcp-test--call 'arch_elp_upgrade nil)
       (should (eq (plist-get seen :all) t))
       (should (eq (plist-get seen :async) t))
-      (arch-mcp-test--call 'arch_elpa_upgrade
+      (arch-mcp-test--call 'arch_elp_upgrade
                            '(:packages ["alpha"] :reinstall t :refresh t :async :json-false :pool_size 2))
       (should (equal (plist-get seen :packages) '("alpha")))
       (should-not (plist-get seen :all))
@@ -86,19 +86,19 @@ Asserts that the handler returns before invoking its completion callback."
       (should (= (plist-get seen :pool-size) 2)))))
 
 (ert-deftest arch-mcp-test-elpa-install-async ()
-  "`arch_elpa_install' always dispatches asynchronously without `:sync'."
-  (let ((arch-elpa-packages-list '(alpha))
+  "`arch_elp_install' always dispatches asynchronously without `:sync'."
+  (let ((arch-elp-packages-list '(alpha))
         calls)
-    (cl-letf (((symbol-function 'arch-elpa-install-packages)
+    (cl-letf (((symbol-function 'arch-elp-install-packages)
                (lambda (targets &rest args)
                  (push (cons targets args) calls)
                  nil)))
-      (let ((res (arch-mcp-test--call 'arch_elpa_install nil)))
+      (let ((res (arch-mcp-test--call 'arch_elp_install nil)))
         (should (equal (plist-get res :status) "started"))
         (should (equal (plist-get res :packages) ["alpha"]))
         (should (eq (plist-get (cdar calls) :async) t))
         (should-not (plist-get (cdar calls) :sync)))
-      (let ((res (arch-mcp-test--call 'arch_elpa_install
+      (let ((res (arch-mcp-test--call 'arch_elp_install
                                       '(:packages ["beta"] :refresh t :async :json-false))))
         (should (equal (plist-get res :status) "started"))
         (should (equal (plist-get res :packages) ["beta"]))
@@ -107,7 +107,7 @@ Asserts that the handler returns before invoking its completion callback."
         (should-not (plist-get (cdar calls) :sync))))))
 
 (ert-deftest arch-mcp-test-elpa-list-and-package-info ()
-  "`arch_elpa_list' and `arch_elpa_package_info' serialize catalog metadata."
+  "`arch_elp_list' and `arch_elp_package_info' serialize catalog metadata."
   (let* ((tmp (make-temp-file "arch-mcp-elpa-" t))
          (package-user-dir tmp)
          (pkg-dir (expand-file-name "alpha-1.0" tmp))
@@ -124,23 +124,23 @@ Asserts that the handler returns before invoking its completion callback."
          (package-alist `((alpha ,alpha-inst) (beta ,beta-inst)))
          (package-archive-contents `((alpha ,alpha-avail) (beta ,beta-inst)))
          (package--initialized t)
-         (arch-elpa-packages-list '(alpha))
-         (arch-elpa-upgrade-packages-list '(alpha)))
+         (arch-elp-packages-list '(alpha))
+         (arch-elp-upgrade-packages-list '(alpha)))
     (unwind-protect
         (progn
           (make-directory pkg-dir t)
-          (cl-letf (((symbol-function 'arch-elpa--ensure-initialized) #'ignore)
-                    ((symbol-function 'arch-elpa--read-installed-commit)
+          (cl-letf (((symbol-function 'arch-elp--ensure-initialized) #'ignore)
+                    ((symbol-function 'arch-elp--read-installed-commit)
                      (lambda (sym)
                        (when (eq sym 'alpha)
                          (list :commit "deadbeef" :stream 'snapshot)))))
-            (let ((res (arch-mcp-test--call 'arch_elpa_list '(:filter "upgradeable"))))
+            (let ((res (arch-mcp-test--call 'arch_elp_list '(:filter "upgradeable"))))
               (should (= (plist-get res :total) 1))
               (let ((item (aref (plist-get res :packages) 0)))
                 (should (equal (plist-get item :name) "alpha"))
                 (should (equal (plist-get item :commit) "deadbeef"))
                 (should (eq (plist-get item :upgradeable) t))))
-            (let ((info (arch-mcp-test--call 'arch_elpa_package_info '(:package "alpha"))))
+            (let ((info (arch-mcp-test--call 'arch_elp_package_info '(:package "alpha"))))
               (should (equal (plist-get info :package) "alpha"))
               (should (equal (plist-get info :available_version) "2.0"))
               (should (equal (plist-get info :stream) "snapshot"))
@@ -148,7 +148,7 @@ Asserts that the handler returns before invoking its completion callback."
       (delete-directory tmp t))))
 
 (ert-deftest arch-mcp-test-elpa-list-and-package-info-cold-cache ()
-  "`arch_elpa_list' and `arch_elpa_package_info' refresh a cold cache asynchronously."
+  "`arch_elp_list' and `arch_elp_package_info' refresh a cold cache asynchronously."
   (let* ((package--initialized t)
          (package-archive-contents nil)
          (alpha-inst (package-desc-create
@@ -159,14 +159,14 @@ Asserts that the handler returns before invoking its completion callback."
          (saved-cb nil))
     (cl-letf (((symbol-function 'package-refresh-contents)
                (lambda (&rest _) (error "sync package-refresh-contents called")))
-              ((symbol-function 'arch-elpa-refresh-archives-async)
+              ((symbol-function 'arch-elp-refresh-archives-async)
                (lambda (cb)
                  (cl-incf refresh-calls)
                  (setq saved-cb cb)
                  nil)))
       (let* ((svc (mcpkit-get-service 'arch))
-             (list-tool (map-elt (mcpkit-service-tools svc) "arch_elpa_list"))
-             (info-tool (map-elt (mcpkit-service-tools svc) "arch_elpa_package_info"))
+             (list-tool (map-elt (mcpkit-service-tools svc) "arch_elp_list"))
+             (info-tool (map-elt (mcpkit-service-tools svc) "arch_elp_package_info"))
              list-res info-err)
         (funcall (mcpkit-tool-handler list-tool)
                  '(:filter "installed")
@@ -189,7 +189,7 @@ Asserts that the handler returns before invoking its completion callback."
         (should (equal info-err "network down"))))))
 
 (ert-deftest arch-mcp-test-elpa-clean-stale-dry-run-and-delete ()
-  "`arch_elpa_clean_stale' reports stale dirs on dry-run and deletes when false."
+  "`arch_elp_clean_stale' reports stale dirs on dry-run and deletes when false."
   (let* ((tmp (make-temp-file "arch-mcp-stale-" t))
          (package-user-dir tmp)
          (package-quickstart-file (expand-file-name "package-quickstart.el" tmp))
@@ -201,13 +201,13 @@ Asserts that the handler returns before invoking its completion callback."
         (progn
           (make-directory old-dir t)
           (make-directory new-dir t)
-          (let ((dry (arch-mcp-test--call 'arch_elpa_clean_stale nil)))
+          (let ((dry (arch-mcp-test--call 'arch_elp_clean_stale nil)))
             (should (eq (plist-get dry :dry_run) t))
             (should (= (plist-get dry :stale_count) 1))
             (should (file-directory-p old-dir)))
-          (cl-letf (((symbol-function 'arch-elpa-schedule-quickstart-refresh)
+          (cl-letf (((symbol-function 'arch-elp-schedule-quickstart-refresh)
                      (lambda (&rest _) (cl-incf qs-calls))))
-            (let ((clean (arch-mcp-test--call 'arch_elpa_clean_stale '(:dry_run :json-false))))
+            (let ((clean (arch-mcp-test--call 'arch_elp_clean_stale '(:dry_run :json-false))))
               (should (eq (plist-get clean :dry_run) :json-false))
               (should (= (plist-get clean :deleted_count) 1))
               (should (= qs-calls 1))
@@ -216,24 +216,24 @@ Asserts that the handler returns before invoking its completion callback."
       (delete-directory tmp t))))
 
 (ert-deftest arch-mcp-test-elpa-refresh-quickstart-async ()
-  "`arch_elpa_refresh_quickstart' delegates to `arch-elpa-refresh-package-quickstart-async'."
+  "`arch_elp_refresh_quickstart' delegates to `arch-elp-refresh-package-quickstart-async'."
   (let ((package-quickstart-file "/tmp/test-quickstart.el")
         seen-force)
-    (cl-letf (((symbol-function 'arch-elpa-refresh-package-quickstart-async)
+    (cl-letf (((symbol-function 'arch-elp-refresh-package-quickstart-async)
                (lambda (force cb)
                  (setq seen-force force)
                  (run-at-time 0 nil cb nil t)
                  nil)))
-      (let ((res (arch-mcp-test--call 'arch_elpa_refresh_quickstart '(:force t))))
+      (let ((res (arch-mcp-test--call 'arch_elp_refresh_quickstart '(:force t))))
         (should (eq seen-force t))
         (should (equal (plist-get res :status) "ok"))
         (should (eq (plist-get res :refreshed) t))
         (should (equal (plist-get res :quickstart_file) "/tmp/test-quickstart.el"))))
-    (cl-letf (((symbol-function 'arch-elpa-refresh-package-quickstart-async)
+    (cl-letf (((symbol-function 'arch-elp-refresh-package-quickstart-async)
                (lambda (_force cb)
                  (funcall cb "boom" nil)
                  nil)))
-      (should-error (arch-mcp-test--call 'arch_elpa_refresh_quickstart nil)
+      (should-error (arch-mcp-test--call 'arch_elp_refresh_quickstart nil)
                     :type 'error))))
 
 (ert-deftest arch-mcp-test-os-list-and-package-info ()

@@ -30,7 +30,7 @@
 
 (declare-function arch-debian--parse-dist-upgrade "arch-debian" (output &optional packages held-names))
 (declare-function arch-debian--list "arch-debian" ())
-(declare-function arch-elpa-upgrade-packages "arch-elpa-bootstrap" (&rest args))
+(declare-function arch-elp-upgrade-packages "arch-elp-bootstrap" (&rest args))
 
 (cl-defstruct (arch-update-item (:constructor arch-update-item--make) (:copier nil))
   "Pending system package update record."
@@ -688,7 +688,7 @@ DONE-PKGS accumulates upgraded names for PLAN, STEP-ID, and STEP."
     (run-hook-with-args 'arch-maintain-before-phase-functions
                         'elpa-upgrade plan step)
     (let ((res
-           (apply #'arch-elpa-upgrade-packages
+           (apply #'arch-elp-upgrade-packages
                   (append
                    (when pkgs (list pkgs))
                    (list :confirm nil

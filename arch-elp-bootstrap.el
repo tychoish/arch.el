@@ -1,4 +1,4 @@
-;;; arch-elpa-bootstrap.el --- ELPA bootstrapping and upgrade workflows -*- lexical-binding: t; -*-
+;;; arch-elp-bootstrap.el --- ELPA bootstrapping and upgrade workflows -*- lexical-binding: t; -*-
 
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
@@ -24,7 +24,7 @@
 (require 'hitl-plan)
 (require 'hitl-plan-ui)
 
-(declare-function arch-elpa-show-info "arch-elpa" (pkg-name))
+(declare-function arch-elp-show-info "arch-elp" (pkg-name))
 (declare-function elpaish--local-repo-path "elpaish" (recipe))
 
 (declare-function package--build-compatibility-table "package" ())
@@ -55,7 +55,7 @@
 (declare-function sprite-future-then "sprite-future" (future callback &optional on-reject))
 (declare-function sprite-future-cancel "sprite-future" (future &optional reason))
 (declare-function sprite-pool-mapcar "sprite-fleet" (fn-or-form items &rest args))
-(declare-function arch-elpa-setup-handle-package-event "arch-elpa-setup" (pkg status &optional res))
+(declare-function arch-elp-setup-handle-package-event "arch-elp-setup" (pkg status &optional res))
 
 (defvar arch-bury-progress-buffers)
 (defvar elpaish-bootstrap-packages)
@@ -73,120 +73,120 @@
 (defvar warning-suppress-log-types)
 (defvar warning-suppress-types)
 
-(defgroup arch-elpa nil
+(defgroup arch-elp nil
   "Emacs Lisp package management."
   :group 'arch)
 
-(defgroup arch-elpa-bootstrap nil
+(defgroup arch-elp-bootstrap nil
   "ELPA package bootstrapping, upgrades, and quickstart optimization."
-  :group 'arch-elpa
-  :prefix "arch-elpa-")
+  :group 'arch-elp
+  :prefix "arch-elp-")
 
-(defcustom arch-elpa-packages-list nil
+(defcustom arch-elp-packages-list nil
   "List of package symbols to ensure are installed on the system.
-Used as the default target list for `arch-elpa-install-packages' when no
+Used as the default target list for `arch-elp-install-packages' when no
 explicit packages are specified."
   :type '(repeat symbol)
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-upgrade-packages-list nil
+(defcustom arch-elp-upgrade-packages-list nil
   "List of package symbols to upgrade on demand.
-Packages in this list are a subset of `arch-elpa-packages-list'.  Used as
-the default target list for `arch-elpa-upgrade-packages'."
+Packages in this list are a subset of `arch-elp-packages-list'.  Used as
+the default target list for `arch-elp-upgrade-packages'."
   :type '(repeat symbol)
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-package-groups nil
+(defcustom arch-elp-package-groups nil
   "Alist mapping package group symbols to group specifications.
 Each entry has the form `(GROUP-NAME :policy POLICY :packages (PKG ...))'
 or simple alist form `(GROUP-NAME . (PKG1 PKG2 ...))'."
   :type '(alist :key-type symbol :value-type sexp)
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-concurrency 1
+(defcustom arch-elp-concurrency 1
   "Maximum concurrent package operations when running asynchronously."
   :type 'integer
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-local-workers nil
+(defcustom arch-elp-local-workers nil
   "Maximum concurrent sprite build workers for local recipe installs.
 When nil, derives the worker limit from `elpaish-parallel-jobs' capped by
 `sprite-max-count' when available."
   :type '(choice (const :tag "Auto" nil)
                  (integer :tag "Worker count"))
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-yield-delay 0.1
+(defcustom arch-elp-yield-delay 0.1
   "Delay in seconds between package steps when yielding to the event loop."
   :type 'number
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-verbose nil
+(defcustom arch-elp-verbose nil
   "When non-nil, emit progress messages for up-to-date packages too."
   :type 'boolean
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-confirm-intermediate nil
+(defcustom arch-elp-confirm-intermediate nil
   "When non-nil, prompt before each package work item during interactive runs."
   :type 'boolean
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-reinstall-mode nil
+(defcustom arch-elp-reinstall-mode nil
   "When non-nil, upgrade operations reinstall packages from configured archives."
   :type 'boolean
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-quickstart-refresh-delay 1.0
+(defcustom arch-elp-quickstart-refresh-delay 1.0
   "Idle seconds to wait before regenerating `package-quickstart-file'."
   :type 'number
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-package-updated-functions nil
+(defcustom arch-elp-package-updated-functions nil
   "Hook run when a package is installed or upgraded.
 Each function is called with three arguments: PKG (symbol), STATUS
 \(\\='installed or \\='upgraded), and RES (the result plist)."
   :type 'hook
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defcustom arch-elpa-after-package-install-hook nil
+(defcustom arch-elp-after-package-install-hook nil
   "Normal hook run after each package is installed or upgraded.
 Functions take no arguments."
   :type 'hook
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defface arch-elpa-up-to-date-face
+(defface arch-elp-up-to-date-face
   '((t :inherit shadow))
   "Face used in the progress buffer for up-to-date packages."
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defvar arch-elpa--quickstart-refresh-timer nil
+(defvar arch-elp--quickstart-refresh-timer nil
   "Timer used to debounce calls to `package-quickstart-refresh'.")
 
-(defvar arch-elpa-quickstart-rebuild-needed nil
+(defvar arch-elp-quickstart-rebuild-needed nil
   "Non-nil when a quickstart load failure requires a forced rebuild.")
 
-(defconst arch-elpa--commit-marker-file ".elpaish-commit"
+(defconst arch-elp--commit-marker-file ".elpaish-commit"
   "Filename inside an installed package directory caching build commit info.")
 
 ;;;###autoload
-(defun arch-elpa-toggle-reinstall-mode ()
+(defun arch-elp-toggle-reinstall-mode ()
   "Toggle forced reinstallation for subsequent upgrade operations."
   (interactive)
-  (setq arch-elpa-reinstall-mode (not arch-elpa-reinstall-mode))
-  (message "arch-elpa reinstall mode %s"
-           (if arch-elpa-reinstall-mode "enabled" "disabled")))
+  (setq arch-elp-reinstall-mode (not arch-elp-reinstall-mode))
+  (message "arch-elp reinstall mode %s"
+           (if arch-elp-reinstall-mode "enabled" "disabled")))
 
-(defun arch-elpa--run-package-updated-hooks (pkg status res)
+(defun arch-elp--run-package-updated-hooks (pkg status res)
   "Run hooks signalling that PKG was installed or upgraded.
 STATUS is `installed' or `upgraded' and RES is the result plist."
-  (when (require 'arch-elpa-setup nil t)
-    (arch-elpa-setup-handle-package-event pkg status res))
-  (run-hook-with-args 'arch-elpa-package-updated-functions pkg status res)
-  (run-hooks 'arch-elpa-after-package-install-hook))
+  (when (require 'arch-elp-setup nil t)
+    (arch-elp-setup-handle-package-event pkg status res))
+  (run-hook-with-args 'arch-elp-package-updated-functions pkg status res)
+  (run-hooks 'arch-elp-after-package-install-hook))
 
 ;;; Catalog & Group Registration
 
-(defun arch-elpa--append-unique-symbols (list-var pkgs)
+(defun arch-elp--append-unique-symbols (list-var pkgs)
   "Append unique non-nil symbols from PKGS to LIST-VAR and return its value."
   (let ((existing (symbol-value list-var))
         (added nil))
@@ -198,35 +198,35 @@ STATUS is `installed' or `upgraded' and RES is the result plist."
     (symbol-value list-var)))
 
 ;;;###autoload
-(defun arch-elpa-register-packages (&rest pkgs)
-  "Append unique package symbols from PKGS to `arch-elpa-packages-list'.
+(defun arch-elp-register-packages (&rest pkgs)
+  "Append unique package symbols from PKGS to `arch-elp-packages-list'.
 PKGS can be package symbols or lists of symbols.  Return the updated list."
-  (arch-elpa--append-unique-symbols 'arch-elpa-packages-list pkgs))
+  (arch-elp--append-unique-symbols 'arch-elp-packages-list pkgs))
 
 ;;;###autoload
-(defun arch-elpa-register-upgrade-packages (&rest pkgs)
-  "Append unique package symbols from PKGS to `arch-elpa-upgrade-packages-list'.
-Also ensures PKGS are present in `arch-elpa-packages-list' so the upgrade
+(defun arch-elp-register-upgrade-packages (&rest pkgs)
+  "Append unique package symbols from PKGS to `arch-elp-upgrade-packages-list'.
+Also ensures PKGS are present in `arch-elp-packages-list' so the upgrade
 list remains a subset of the installed package catalog."
-  (arch-elpa--append-unique-symbols 'arch-elpa-packages-list pkgs)
-  (arch-elpa--append-unique-symbols 'arch-elpa-upgrade-packages-list pkgs))
+  (arch-elp--append-unique-symbols 'arch-elp-packages-list pkgs)
+  (arch-elp--append-unique-symbols 'arch-elp-upgrade-packages-list pkgs))
 
-(defun arch-elpa--install-group-p (group)
+(defun arch-elp--install-group-p (group)
   "Return non-nil if GROUP represents an install-only group."
   (or (memq group '(install install-only))
       (and (symbolp group)
            (string-prefix-p "install-" (symbol-name group)))))
 
-(defun arch-elpa--group-policy (group-entry)
+(defun arch-elp--group-policy (group-entry)
   "Return policy (`upgrade' or `install') for GROUP-ENTRY."
   (cond
    ((and (cdr group-entry) (keywordp (cadr group-entry)))
     (or (plist-get (cdr group-entry) :policy) 'upgrade))
-   ((arch-elpa--install-group-p (car group-entry))
+   ((arch-elp--install-group-p (car group-entry))
     'install)
    (t 'upgrade)))
 
-(defun arch-elpa--group-packages-list (group-entry)
+(defun arch-elp--group-packages-list (group-entry)
   "Return list of unique package symbols from GROUP-ENTRY."
   (let ((raw (if (and (cdr group-entry) (keywordp (cadr group-entry)))
                  (plist-get (cdr group-entry) :packages)
@@ -235,127 +235,127 @@ list remains a subset of the installed package catalog."
                 (delete-dups (flatten-tree raw)))))
 
 ;;;###autoload
-(defun arch-elpa-get-group-packages (group)
+(defun arch-elp-get-group-packages (group)
   "Return list of package symbols registered under GROUP symbol."
-  (when-let* ((entry (assq group arch-elpa-package-groups)))
-    (arch-elpa--group-packages-list entry)))
+  (when-let* ((entry (assq group arch-elp-package-groups)))
+    (arch-elp--group-packages-list entry)))
 
 ;;;###autoload
-(defun arch-elpa-register-group (group pkgs &optional policy)
+(defun arch-elp-register-group (group pkgs &optional policy)
   "Register package symbols PKGS under GROUP symbol with POLICY.
 POLICY can be `upgrade' (default) or `install'.  If GROUP matches
 `install', `install-only', or starts with \"install-\" and POLICY is
-nil, POLICY defaults to `install'.  Returns `arch-elpa-package-groups'."
+nil, POLICY defaults to `install'.  Returns `arch-elp-package-groups'."
   (unless (symbolp group)
     (user-error "GROUP must be a symbol, got %S" group))
-  (let* ((actual-policy (or policy (if (arch-elpa--install-group-p group)
+  (let* ((actual-policy (or policy (if (arch-elp--install-group-p group)
                                        'install
                                      'upgrade)))
          (clean-pkgs (seq-filter (lambda (p) (and (symbolp p) p))
                                  (delete-dups (flatten-tree pkgs))))
-         (existing (assq group arch-elpa-package-groups))
-         (prior-pkgs (when existing (arch-elpa--group-packages-list existing)))
+         (existing (assq group arch-elp-package-groups))
+         (prior-pkgs (when existing (arch-elp--group-packages-list existing)))
          (combined (delete-dups (append prior-pkgs clean-pkgs)))
          (spec (list :policy actual-policy :packages combined)))
-    (setq arch-elpa-package-groups
+    (setq arch-elp-package-groups
           (if existing
               (mapcar (lambda (entry)
                         (if (eq entry existing)
                             (cons group spec)
                           entry))
-                      arch-elpa-package-groups)
-            (cons (cons group spec) arch-elpa-package-groups)))
+                      arch-elp-package-groups)
+            (cons (cons group spec) arch-elp-package-groups)))
     (if (eq actual-policy 'upgrade)
-        (apply #'arch-elpa-register-upgrade-packages clean-pkgs)
-      (apply #'arch-elpa-register-packages clean-pkgs)))
-  arch-elpa-package-groups)
+        (apply #'arch-elp-register-upgrade-packages clean-pkgs)
+      (apply #'arch-elp-register-packages clean-pkgs)))
+  arch-elp-package-groups)
 
 ;;;###autoload
-(defun arch-elpa-register-groups (&optional groups)
-  "Register package GROUPS into `arch-elpa-package-groups'.
-GROUPS defaults to `arch-elpa-package-groups' when omitted or nil.
+(defun arch-elp-register-groups (&optional groups)
+  "Register package GROUPS into `arch-elp-package-groups'.
+GROUPS defaults to `arch-elp-package-groups' when omitted or nil.
 GROUPS is an alist of `(GROUP . (PKG ...))' or
 `(GROUP :policy POLICY :packages (PKG ...))'."
   (interactive)
-  (dolist (entry (copy-sequence (or groups arch-elpa-package-groups)))
+  (dolist (entry (copy-sequence (or groups arch-elp-package-groups)))
     (cond
      ((and (consp entry) (keywordp (cadr entry)))
-      (arch-elpa-register-group
+      (arch-elp-register-group
        (car entry)
        (plist-get (cdr entry) :packages)
        (plist-get (cdr entry) :policy)))
      ((consp entry)
-      (arch-elpa-register-group
+      (arch-elp-register-group
        (car entry)
        (cdr entry)
-       (if (arch-elpa--install-group-p (car entry)) 'install 'upgrade)))))
-  arch-elpa-package-groups)
+       (if (arch-elp--install-group-p (car entry)) 'install 'upgrade)))))
+  arch-elp-package-groups)
 
-(defun arch-elpa--get-upgrade-packages ()
-  "Return packages from upgrade list that are in `arch-elpa-packages-list'."
-  (seq-filter (lambda (p) (memq p arch-elpa-packages-list))
-              arch-elpa-upgrade-packages-list))
+(defun arch-elp--get-upgrade-packages ()
+  "Return packages from upgrade list that are in `arch-elp-packages-list'."
+  (seq-filter (lambda (p) (memq p arch-elp-packages-list))
+              arch-elp-upgrade-packages-list))
 
 ;;; Commit Marker Helpers
 
-(defun arch-elpa--valid-commit-p (commit)
+(defun arch-elp--valid-commit-p (commit)
   "Return COMMIT when it is a non-empty, committed hash string."
   (and (stringp commit)
        (not (string-empty-p commit))
        (not (equal commit "uncommitted"))
        commit))
 
-(defun arch-elpa--read-installed-commit (pkg)
+(defun arch-elp--read-installed-commit (pkg)
   "Return cached commit plist (:commit HASH :stream STREAM) for PKG, or nil."
   (when-let* ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist))))
               ((package-desc-p desc))
               (dir (package-desc-dir desc))
               ((stringp dir))
-              (marker (expand-file-name arch-elpa--commit-marker-file dir))
+              (marker (expand-file-name arch-elp--commit-marker-file dir))
               ((file-readable-p marker)))
     (condition-case nil
         (with-temp-buffer
           (insert-file-contents marker)
           (let ((data (read (current-buffer))))
             (cond
-             ((arch-elpa--valid-commit-p data)
+             ((arch-elp--valid-commit-p data)
               (list :commit data))
              ((and (listp data)
-                   (arch-elpa--valid-commit-p (plist-get data :commit)))
+                   (arch-elp--valid-commit-p (plist-get data :commit)))
               data))))
       (error nil))))
 
-(defun arch-elpa--write-installed-commit (desc commit &optional stream)
+(defun arch-elp--write-installed-commit (desc commit &optional stream)
   "Record COMMIT and STREAM in DESC's install directory, or remove if nil."
   (when-let* (((package-desc-p desc))
               (dir (package-desc-dir desc))
               ((stringp dir))
               ((file-directory-p dir)))
-    (let ((marker (expand-file-name arch-elpa--commit-marker-file dir)))
-      (if (arch-elpa--valid-commit-p commit)
+    (let ((marker (expand-file-name arch-elp--commit-marker-file dir)))
+      (if (arch-elp--valid-commit-p commit)
           (with-temp-file marker
             (insert (prin1-to-string (list :commit commit :stream stream)) "\n"))
         (when (file-exists-p marker)
           (delete-file marker))))))
 
-(defun arch-elpa--archive-commit (arch-desc)
+(defun arch-elp--archive-commit (arch-desc)
   "Return the `:commit' extra string from ARCH-DESC, or nil."
   (when (package-desc-p arch-desc)
     (let ((commit (cdr (assq :commit (package-desc-extras arch-desc)))))
       (when (and (stringp commit) (not (string-empty-p commit)))
         commit))))
 
-(defun arch-elpa--commit-matches-p (pkg commit &optional stream)
+(defun arch-elp--commit-matches-p (pkg commit &optional stream)
   "Return non-nil when PKG's installed commit marker matches COMMIT and STREAM."
-  (when-let* ((valid (arch-elpa--valid-commit-p commit))
-              (cached (arch-elpa--read-installed-commit pkg)))
+  (when-let* ((valid (arch-elp--valid-commit-p commit))
+              (cached (arch-elp--read-installed-commit pkg)))
     (let ((cached-stream (plist-get cached :stream)))
       (and (equal (plist-get cached :commit) valid)
            (or (null stream)
                (null cached-stream)
                (eq cached-stream stream))))))
 
-(defun arch-elpa--reload-previously-loaded (desc)
+(defun arch-elp--reload-previously-loaded (desc)
   "Reload previously loaded features for package DESC when supported."
   (when (and desc (fboundp 'package--reload-previously-loaded))
     (condition-case nil
@@ -365,7 +365,7 @@ GROUPS is an alist of `(GROUP . (PKG ...))' or
 ;;; Package Maintenance & Cleanup
 
 ;;;###autoload
-(defun arch-elpa-delete-package-artifacts (pkg)
+(defun arch-elp-delete-package-artifacts (pkg)
   "Delete installed directory and artifacts for PKG in `package-user-dir'.
 PKG can be a string or symbol.  Returns list of deleted file paths."
   (let* ((pkg-sym (if (stringp pkg) (intern pkg) pkg))
@@ -387,7 +387,7 @@ PKG can be a string or symbol.  Returns list of deleted file paths."
       (setq package-alist (assq-delete-all pkg-sym package-alist)))
     (nreverse deleted)))
 
-(defun arch-elpa--collect-stale-package-entries (elpa-dir)
+(defun arch-elp--collect-stale-package-entries (elpa-dir)
   "Return list of stale package plists under ELPA-DIR."
   (let ((groups (make-hash-table :test #'equal))
         (stale-entries nil))
@@ -428,7 +428,7 @@ PKG can be a string or symbol.  Returns list of deleted file paths."
     (nreverse stale-entries)))
 
 ;;;###autoload
-(defun arch-elpa-clean-stale-packages (&optional no-prompt)
+(defun arch-elp-clean-stale-packages (&optional no-prompt)
   "Find and remove older, duplicate versions of packages in `package-user-dir'.
 Keeps the newest version of each package and prompts to delete older
 versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
@@ -438,12 +438,12 @@ versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
                (stringp package-user-dir)
                (file-directory-p package-user-dir))
     (user-error "Package directory %s does not exist" package-user-dir))
-  (let ((stale-entries (arch-elpa--collect-stale-package-entries package-user-dir))
+  (let ((stale-entries (arch-elp--collect-stale-package-entries package-user-dir))
         (deleted-count 0)
         (delete-all no-prompt))
     (if (null stale-entries)
         (progn
-          (message "[arch-elpa] No stale package versions found in %s" package-user-dir)
+          (message "[arch-elp] No stale package versions found in %s" package-user-dir)
           0)
       (catch 'cancel
         (dolist (item stale-entries)
@@ -472,17 +472,17 @@ versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
               (delete-directory full-dir t)
               (seq-do #'delete-file associated)
               (cl-incf deleted-count)
-              (message "[arch-elpa] Deleted stale package %s" dir-name)))))
+              (message "[arch-elp] Deleted stale package %s" dir-name)))))
       (when (> deleted-count 0)
-        (arch-elpa-schedule-quickstart-refresh))
-      (message "[arch-elpa] Finished cleaning: deleted %d stale package version(s)"
+        (arch-elp-schedule-quickstart-refresh))
+      (message "[arch-elp] Finished cleaning: deleted %d stale package version(s)"
                deleted-count)
       deleted-count)))
 
 ;;; Load-Path Sync & Reactivation
 
 ;;;###autoload
-(defun arch-elpa-sync-package-load-paths ()
+(defun arch-elp-sync-package-load-paths ()
   "Prune stale package directories from `load-path'.
 Also ensures current ELPA directories and autoloads are loaded."
   (let ((elpa-dir (expand-file-name package-user-dir)))
@@ -530,7 +530,7 @@ Also ensures current ELPA directories and autoloads are loaded."
          newest-dirs)))))
 
 ;;;###autoload
-(defun arch-elpa-reactivate-packages ()
+(defun arch-elp-reactivate-packages ()
   "Refresh installed package activation and reload previously loaded files.
 Reload failures are warned and do not prevent other packages from loading."
   (interactive)
@@ -573,7 +573,7 @@ Reload failures are warned and do not prevent other packages from loading."
         (error (push (cons item (error-message-string err)) failures))))
     (setq failures (nreverse failures))
     (if failures
-        (display-warning 'arch-elpa-bootstrap
+        (display-warning 'arch-elp-bootstrap
                          (format "Package reload failures: %S" failures))
       (message "Reactivated packages and reloaded %d files" count))
     failures))
@@ -581,7 +581,7 @@ Reload failures are warned and do not prevent other packages from loading."
 ;;; Quickstart Management & Optimization
 
 ;;;###autoload
-(defun arch-elpa-optimize-quickstart-file (file)
+(defun arch-elp-optimize-quickstart-file (file)
   "Transform FILE (`package-quickstart.el') into a streamlined format.
 Consolidates `load-path' additions into a static pre-expanded list,
 strips docstrings, removes definition prefixes, and removes redundant
@@ -641,13 +641,13 @@ boilerplate."
           (insert "\n              load-path))\n\n"))
         (write-region (point-min) (point-max) file nil 'silent)))))
 
-(defun arch-elpa--package-quickstart-refresh-optimize (orig-fn &rest args)
+(defun arch-elp--package-quickstart-refresh-optimize (orig-fn &rest args)
   "Optimize quickstart file format and compile bytecode around ORIG-FN with ARGS."
   (require 'bytecomp)
   (let ((real-byte-compile (symbol-function 'byte-compile-file)))
     (cl-letf (((symbol-function 'byte-compile-file)
                (lambda (file)
-                 (arch-elpa-optimize-quickstart-file file)
+                 (arch-elp-optimize-quickstart-file file)
                  (with-temp-buffer
                    (let ((byte-compile-log-buffer (buffer-name))
                          (display-buffer-alist
@@ -672,23 +672,23 @@ boilerplate."
                  file)))
       (apply orig-fn args))))
 
-(defun arch-elpa--ensure-quickstart-advice ()
+(defun arch-elp--ensure-quickstart-advice ()
   "Install quickstart optimization advice once and strip legacy elpaish advice."
   (advice-remove 'package-quickstart-refresh
                  #'elpaish-install--package-quickstart-refresh-optimize)
   (when (fboundp 'elpaish-install--package-quickstart-refresh-optimize)
     (advice-remove 'package-quickstart-refresh
                    (symbol-function 'elpaish-install--package-quickstart-refresh-optimize)))
-  (unless (advice-member-p #'arch-elpa--package-quickstart-refresh-optimize
+  (unless (advice-member-p #'arch-elp--package-quickstart-refresh-optimize
                            'package-quickstart-refresh)
     (advice-add 'package-quickstart-refresh :around
-                #'arch-elpa--package-quickstart-refresh-optimize)))
+                #'arch-elp--package-quickstart-refresh-optimize)))
 
 ;;;###autoload
-(defun arch-elpa-package-quickstart-stale-p ()
+(defun arch-elp-package-quickstart-stale-p ()
   "Return non-nil when `package-quickstart-file' or its .elc is missing or stale."
   (let ((elc (concat (file-name-sans-extension package-quickstart-file) ".elc")))
-    (or arch-elpa-quickstart-rebuild-needed
+    (or arch-elp-quickstart-rebuild-needed
         (not (file-exists-p package-quickstart-file))
         (not (file-exists-p elc))
         (time-less-p
@@ -710,25 +710,25 @@ boilerplate."
                     (directory-files package-user-dir t "\\`[^.]" t))))))))
 
 ;;;###autoload
-(defun arch-elpa-refresh-package-quickstart (&optional force)
+(defun arch-elp-refresh-package-quickstart (&optional force)
   "Regenerate `package-quickstart-file' and clear the debounce timer.
 When FORCE is nil, do nothing unless quickstart file is stale.
 Returns non-nil when quickstart was refreshed."
   (interactive "P")
-  (setq arch-elpa--quickstart-refresh-timer nil)
-  (when (or force (arch-elpa-package-quickstart-stale-p))
-    (message "[arch-elpa] %s; refreshing package quickstart"
+  (setq arch-elp--quickstart-refresh-timer nil)
+  (when (or force (arch-elp-package-quickstart-stale-p))
+    (message "[arch-elp] %s; refreshing package quickstart"
              (if force "Package changes detected or refresh requested"
                "Package quickstart is stale"))
     (require 'package)
-    (arch-elpa--ensure-quickstart-advice)
-    (arch-elpa-sync-package-load-paths)
+    (arch-elp--ensure-quickstart-advice)
+    (arch-elp-sync-package-load-paths)
     (package-quickstart-refresh)
-    (setq arch-elpa-quickstart-rebuild-needed nil)
-    (arch-elpa--native-compile-quickstart)
+    (setq arch-elp-quickstart-rebuild-needed nil)
+    (arch-elp--native-compile-quickstart)
     t))
 
-(defun arch-elpa--native-compile-quickstart ()
+(defun arch-elp--native-compile-quickstart ()
   "Native-compile `package-quickstart-file' when native compilation is available."
   (when (and (fboundp 'native-comp-available-p)
              (native-comp-available-p)
@@ -739,14 +739,14 @@ Returns non-nil when quickstart was refreshed."
       (when (fboundp 'native-compile)
         (native-compile package-quickstart-file)))))
 
-(defvar arch-elpa--quickstart-process nil
+(defvar arch-elp--quickstart-process nil
   "Batch subprocess regenerating `package-quickstart-file', or nil.")
 
-(defvar arch-elpa--quickstart-callbacks nil
-  "Callbacks waiting for `arch-elpa--quickstart-process'.
+(defvar arch-elp--quickstart-callbacks nil
+  "Callbacks waiting for `arch-elp--quickstart-process'.
 Each is called with (ERR REFRESHED).")
 
-(defun arch-elpa--quickstart-command ()
+(defun arch-elp--quickstart-command ()
   "Return the command line for a batch Emacs regenerating the quickstart file."
   (list (expand-file-name invocation-name invocation-directory)
         "--batch" "-Q"
@@ -759,122 +759,122 @@ Each is called with (ERR REFRESHED).")
                    (setq package-quickstart-file ,package-quickstart-file)
                    (setq package-quickstart t)
                    (require 'package)
-                   (require 'arch-elpa-bootstrap)
-                   (arch-elpa--ensure-quickstart-advice)
+                   (require 'arch-elp-bootstrap)
+                   (arch-elp--ensure-quickstart-advice)
                    (package-quickstart-refresh)))))
 
-(defun arch-elpa--quickstart-sentinel (process _event)
+(defun arch-elp--quickstart-sentinel (process _event)
   "Finish an asynchronous quickstart refresh when PROCESS exits."
   (unless (process-live-p process)
-    (setq arch-elpa--quickstart-process nil)
-    (let ((callbacks (prog1 (nreverse arch-elpa--quickstart-callbacks)
-                       (setq arch-elpa--quickstart-callbacks nil)))
+    (setq arch-elp--quickstart-process nil)
+    (let ((callbacks (prog1 (nreverse arch-elp--quickstart-callbacks)
+                       (setq arch-elp--quickstart-callbacks nil)))
           (ok (zerop (process-exit-status process)))
           (err nil))
       (if ok
           (progn
-            (setq arch-elpa-quickstart-rebuild-needed nil)
-            (arch-elpa--native-compile-quickstart)
-            (message "[arch-elpa] package quickstart refreshed"))
+            (setq arch-elp-quickstart-rebuild-needed nil)
+            (arch-elp--native-compile-quickstart)
+            (message "[arch-elp] package quickstart refreshed"))
         (setq err (format "package quickstart refresh failed (see %s)"
                           (buffer-name (process-buffer process))))
-        (message "[arch-elpa] %s" err))
+        (message "[arch-elp] %s" err))
       (dolist (cb callbacks)
         (funcall cb err ok)))))
 
 ;;;###autoload
-(defun arch-elpa-refresh-package-quickstart-async (&optional force callback)
+(defun arch-elp-refresh-package-quickstart-async (&optional force callback)
   "Regenerate `package-quickstart-file' in a batch subprocess.
 Do nothing unless the quickstart file is stale or FORCE is non-nil.
 Noninteractive sessions refresh synchronously.  When CALLBACK is non-nil,
 invoke it with (ERR REFRESHED).  Return the subprocess, the
 already-running one, or nil when nothing was started."
   (interactive "P")
-  (setq arch-elpa--quickstart-refresh-timer nil)
+  (setq arch-elp--quickstart-refresh-timer nil)
   (cond
    (noninteractive
     (condition-case err
-        (let ((refreshed (arch-elpa-refresh-package-quickstart force)))
+        (let ((refreshed (arch-elp-refresh-package-quickstart force)))
           (when callback (funcall callback nil refreshed)))
       (error (when callback (funcall callback (error-message-string err) nil))))
     nil)
-   ((process-live-p arch-elpa--quickstart-process)
-    (when callback (push callback arch-elpa--quickstart-callbacks))
-    arch-elpa--quickstart-process)
-   ((or force (arch-elpa-package-quickstart-stale-p))
+   ((process-live-p arch-elp--quickstart-process)
+    (when callback (push callback arch-elp--quickstart-callbacks))
+    arch-elp--quickstart-process)
+   ((or force (arch-elp-package-quickstart-stale-p))
     (require 'package)
-    (arch-elpa-sync-package-load-paths)
-    (when callback (push callback arch-elpa--quickstart-callbacks))
-    (message "[arch-elpa] refreshing package quickstart in the background")
-    (setq arch-elpa--quickstart-process
-          (make-process :name "arch-elpa-quickstart"
-                        :buffer (get-buffer-create " *arch-elpa-quickstart*")
-                        :command (arch-elpa--quickstart-command)
+    (arch-elp-sync-package-load-paths)
+    (when callback (push callback arch-elp--quickstart-callbacks))
+    (message "[arch-elp] refreshing package quickstart in the background")
+    (setq arch-elp--quickstart-process
+          (make-process :name "arch-elp-quickstart"
+                        :buffer (get-buffer-create " *arch-elp-quickstart*")
+                        :command (arch-elp--quickstart-command)
                         :connection-type 'pipe
                         :noquery t
-                        :sentinel #'arch-elpa--quickstart-sentinel)))
+                        :sentinel #'arch-elp--quickstart-sentinel)))
    (t
     (when callback (funcall callback nil nil))
     nil)))
 
 ;;;###autoload
-(defun arch-elpa-flush-package-quickstart (&optional force)
+(defun arch-elp-flush-package-quickstart (&optional force)
   "Ensure any pending `package-quickstart-refresh' runs immediately.
 When FORCE is non-nil, force refresh even if no debounce timer was pending."
-  (when (or force (timerp arch-elpa--quickstart-refresh-timer))
-    (when (timerp arch-elpa--quickstart-refresh-timer)
-      (cancel-timer arch-elpa--quickstart-refresh-timer)
-      (setq arch-elpa--quickstart-refresh-timer nil))
-    (arch-elpa-refresh-package-quickstart t)))
+  (when (or force (timerp arch-elp--quickstart-refresh-timer))
+    (when (timerp arch-elp--quickstart-refresh-timer)
+      (cancel-timer arch-elp--quickstart-refresh-timer)
+      (setq arch-elp--quickstart-refresh-timer nil))
+    (arch-elp-refresh-package-quickstart t)))
 
 ;;;###autoload
-(defun arch-elpa-schedule-quickstart-refresh (&rest _)
+(defun arch-elp-schedule-quickstart-refresh (&rest _)
   "Debounce regeneration of `package-quickstart-file' after package operations."
   (if noninteractive
-      (arch-elpa-refresh-package-quickstart t)
-    (when (timerp arch-elpa--quickstart-refresh-timer)
-      (cancel-timer arch-elpa--quickstart-refresh-timer))
-    (setq arch-elpa--quickstart-refresh-timer
-          (run-with-idle-timer arch-elpa-quickstart-refresh-delay
+      (arch-elp-refresh-package-quickstart t)
+    (when (timerp arch-elp--quickstart-refresh-timer)
+      (cancel-timer arch-elp--quickstart-refresh-timer))
+    (setq arch-elp--quickstart-refresh-timer
+          (run-with-idle-timer arch-elp-quickstart-refresh-delay
                                nil
                                (lambda ()
-                                 (arch-elpa-refresh-package-quickstart-async t))))))
+                                 (arch-elp-refresh-package-quickstart-async t))))))
 
-(defun arch-elpa--on-bootstrap-finished (results _action)
+(defun arch-elp--on-bootstrap-finished (results _action)
   "Schedule quickstart refresh when RESULTS include installed or upgraded items."
   (when (seq-some (lambda (result)
                     (memq (plist-get result :status) '(:installed :upgraded)))
                   results)
-    (arch-elpa-schedule-quickstart-refresh)))
+    (arch-elp-schedule-quickstart-refresh)))
 
-(defcustom arch-elpa-bootstrap-finished-functions
-  (list #'arch-elpa--on-bootstrap-finished)
+(defcustom arch-elp-bootstrap-finished-functions
+  (list #'arch-elp--on-bootstrap-finished)
   "Hook run when package bootstrap or installation completes.
 Each function is called with two arguments: RES-LIST (the list of package
 result plists) and ACTION (symbol, \\='upgrade or \\='install)."
   :type 'hook
-  :group 'arch-elpa-bootstrap)
+  :group 'arch-elp-bootstrap)
 
-(defvar arch-elpa--active-cancel-handle nil
+(defvar arch-elp--active-cancel-handle nil
   "Cancellation handle function for active async package operation.")
 
-(defvar arch-elpa--active-plan nil
+(defvar arch-elp--active-plan nil
   "Currently active `hitl-plan' for ELPA bootstrap/upgrade operations.")
 
-(defvar arch-elpa--plan-sessions (make-hash-table :test #'equal)
-  "Runtime session state for `arch-elpa' `hitl-plan' executions keyed by plan ID.")
+(defvar arch-elp--plan-sessions (make-hash-table :test #'equal)
+  "Runtime session state for `arch-elp' `hitl-plan' executions keyed by plan ID.")
 
-(defun arch-elpa--require-elpaish ()
+(defun arch-elp--require-elpaish ()
   "Ensure optional `elpaish' recipe and build functions are loaded."
   (unless (and (fboundp 'elpaish-resolve-recipe)
                (fboundp 'elpaish-build-package))
     (user-error "Local recipe builds require `elpaish'; load `elpaish' and `elpaish-recipes' first")))
 
-(defun arch-elpa--resolve-local-workers (&optional workers)
+(defun arch-elp--resolve-local-workers (&optional workers)
   "Return effective positive integer worker count for local sprite builds.
-WORKERS overrides `arch-elpa-local-workers'.  When neither is set, derives
+WORKERS overrides `arch-elp-local-workers'.  When neither is set, derives
 the limit from `elpaish-parallel-jobs' capped by `sprite-max-count'."
-  (let ((explicit (or workers arch-elpa-local-workers)))
+  (let ((explicit (or workers arch-elp-local-workers)))
     (if (and (integerp explicit) (> explicit 0))
         explicit
       (let* ((jobs (if (and (boundp 'elpaish-parallel-jobs)
@@ -889,32 +889,32 @@ the limit from `elpaish-parallel-jobs' capped by `sprite-max-count'."
                     jobs)))
         (max 1 (min jobs cap))))))
 
-(defun arch-elpa--resolve-recipe (pkg)
+(defun arch-elp--resolve-recipe (pkg)
   "Resolve `elpaish-recipe' for PKG when `elpaish' is loaded."
   (when (fboundp 'elpaish-resolve-recipe)
     (elpaish-resolve-recipe pkg)))
 
-(defun arch-elpa--repo-clean-hash (recipe)
+(defun arch-elp--repo-clean-hash (recipe)
   "Return clean Git HEAD hash for RECIPE when `elpaish' is loaded."
   (when (fboundp 'elpaish-repo-clean-hash)
     (elpaish-repo-clean-hash recipe)))
 
-(defun arch-elpa--ensure-recipes-loaded ()
+(defun arch-elp--ensure-recipes-loaded ()
   "Load `elpaish-registry' recipes when `elpaish' is available and empty."
-  (arch-elpa--require-elpaish)
+  (arch-elp--require-elpaish)
   (unless (and (boundp 'elpaish-registry)
                (hash-table-p elpaish-registry)
                (> (hash-table-count elpaish-registry) 0))
     (when (fboundp 'elpaish-load-packages)
       (elpaish-load-packages))))
 
-(defun arch-elpa--installed-version (pkg)
+(defun arch-elp--installed-version (pkg)
   "Return the installed version of PKG as a string, or \"not installed\"."
   (if-let* ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist)))))
       (package-version-join (package-desc-version desc))
     "not installed"))
 
-(defun arch-elpa--archive-version (pkg)
+(defun arch-elp--archive-version (pkg)
   "Return available archive version string for PKG, or nil if unknown."
   (when-let* ((entry (and (boundp 'package-archive-contents)
                           (listp package-archive-contents)
@@ -923,7 +923,7 @@ the limit from `elpaish-parallel-jobs' capped by `sprite-max-count'."
               (ver (and (package-desc-p desc) (package-desc-version desc))))
     (package-version-join ver)))
 
-(defun arch-elpa--package-install-dir (pkg version)
+(defun arch-elp--package-install-dir (pkg version)
   "Return installed directory path for PKG and VERSION if it exists."
   (when (and (boundp 'package-user-dir)
              (stringp package-user-dir)
@@ -932,7 +932,7 @@ the limit from `elpaish-parallel-jobs' capped by `sprite-max-count'."
     (let ((dir (expand-file-name (format "%s-%s" pkg version) package-user-dir)))
       (when (file-directory-p dir) dir))))
 
-(defun arch-elpa--version-generation-time (version)
+(defun arch-elp--version-generation-time (version)
   "Extract generation timestamp string from snapshot VERSION if date-based.
 VERSION may be a version string or version list.  Returns \"YYYY-MM-DD HH:MM\"
 or nil."
@@ -961,21 +961,21 @@ or nil."
         (when (and (<= 1 month 12) (<= 1 day 31) (<= 0 hour 23) (<= 0 min 59))
           (format "%04d-%02d-%02d %02d:%02d" year month day hour min))))))
 
-(defun arch-elpa--package-previous-timestamps (pkg &optional version-str)
+(defun arch-elp--package-previous-timestamps (pkg &optional version-str)
   "Return plist of previous version and timestamps for PKG.
 Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
   (let* ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist))))
          (ver (or version-str
                   (and (package-desc-p desc)
                        (package-version-join (package-desc-version desc)))
-                  (arch-elpa--installed-version pkg)))
+                  (arch-elp--installed-version pkg)))
          (installed-p (and (stringp ver) (not (string= ver "not installed"))))
          (inst-dir (and installed-p
                         (or (and (package-desc-p desc)
                                  (stringp (package-desc-dir desc))
                                  (file-directory-p (package-desc-dir desc))
                                  (package-desc-dir desc))
-                            (arch-elpa--package-install-dir pkg ver))))
+                            (arch-elp--package-install-dir pkg ver))))
          (raw-ver (when (and inst-dir
                              (string-match (format "\\`%s-\\(.+\\)\\'"
                                                    (regexp-quote (symbol-name pkg)))
@@ -992,7 +992,7 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
                               (let ((af (expand-file-name (format "%s-autoloads.el" pkg) inst-dir)))
                                 (when (file-exists-p af) af))))
          (prev-gen (when installed-p
-                     (or (arch-elpa--version-generation-time (or raw-ver ver))
+                     (or (arch-elp--version-generation-time (or raw-ver ver))
                          (when pkg-file
                            (format-time-string
                             "%Y-%m-%d %H:%M"
@@ -1009,7 +1009,7 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
           :prev-generated prev-gen
           :prev-local-update prev-local)))
 
-(defun arch-elpa--package-up-to-date-p (pkg &optional action stream)
+(defun arch-elp--package-up-to-date-p (pkg &optional action stream)
   "Return non-nil when PKG is already up to date for ACTION and STREAM."
   (let ((act (or action 'upgrade)))
     (cond
@@ -1019,9 +1019,9 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
       nil)
      ((eq act 'repo-install)
       (when (package-installed-p pkg)
-        (when-let* ((recipe (arch-elpa--resolve-recipe pkg))
-                    (clean-hash (arch-elpa--repo-clean-hash recipe)))
-          (arch-elpa--commit-matches-p pkg clean-hash stream))))
+        (when-let* ((recipe (arch-elp--resolve-recipe pkg))
+                    (clean-hash (arch-elp--repo-clean-hash recipe)))
+          (arch-elp--commit-matches-p pkg clean-hash stream))))
      (t
       (when (package-installed-p pkg)
         (let* ((inst-desc (and (boundp 'package-alist)
@@ -1033,8 +1033,8 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
                               (package-desc-version inst-desc)))
                (arch-ver (and (package-desc-p arch-desc)
                               (package-desc-version arch-desc)))
-               (arch-commit (arch-elpa--archive-commit arch-desc))
-               (cached-commit (plist-get (arch-elpa--read-installed-commit pkg) :commit)))
+               (arch-commit (arch-elp--archive-commit arch-desc))
+               (cached-commit (plist-get (arch-elp--read-installed-commit pkg) :commit)))
           (cond
            ((and arch-commit cached-commit (equal arch-commit cached-commit))
             t)
@@ -1049,7 +1049,7 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
 
 ;;; Artifact Verification & Local Build Install
 
-(defun arch-elpa--verify-artifact (artifact recipe)
+(defun arch-elp--verify-artifact (artifact recipe)
   "Verify that tar ARTIFACT contains the expected main file for RECIPE."
   (when (and artifact
              (stringp artifact)
@@ -1077,12 +1077,12 @@ Inspects `package-alist' and `package-user-dir' using VERSION-STR if given."
               (error "Refusing to install %s: main file %s missing from artifact %s"
                      name main-file (file-name-nondirectory artifact)))))))))
 
-(defun arch-elpa--install-built-artifact (pkg artifact recipe &optional prev-ver clean-hash stream notify)
+(defun arch-elp--install-built-artifact (pkg artifact recipe &optional prev-ver clean-hash stream notify)
   "Verify and install ARTIFACT for PKG and RECIPE, caching CLEAN-HASH.
 PREV-VER is the prior version string if upgrading.  STREAM is recorded in
 the commit marker.  When NOTIFY is non-nil, log installation and run
 package-updated hooks.  Returns a result plist with `:desc'."
-  (arch-elpa--verify-artifact artifact recipe)
+  (arch-elp--verify-artifact artifact recipe)
   (let* ((pkg-sym (if (symbolp pkg) pkg (intern (format "%s" pkg))))
          (pkg-name (symbol-name pkg-sym))
          (built-desc (package-install-file artifact))
@@ -1098,37 +1098,37 @@ package-updated hooks.  Returns a result plist with `:desc'."
                     :from prev-ver
                     :to new-ver
                     :desc desc)))
-    (arch-elpa--write-installed-commit
+    (arch-elp--write-installed-commit
      desc
-     (when (equal clean-hash (arch-elpa--repo-clean-hash recipe))
+     (when (equal clean-hash (arch-elp--repo-clean-hash recipe))
        clean-hash)
      stream)
-    (arch-elpa--reload-previously-loaded desc)
+    (arch-elp--reload-previously-loaded desc)
     (when notify
-      (message "[arch-elpa] Installed %s (%s)" pkg-name (or new-ver ""))
-      (arch-elpa--run-package-updated-hooks
+      (message "[arch-elp] Installed %s (%s)" pkg-name (or new-ver ""))
+      (arch-elp--run-package-updated-hooks
        pkg-sym (if prev-ver 'upgraded 'installed) res))
     res))
 
-(defun arch-elpa--process-repository-package (pkg &optional stream)
+(defun arch-elp--process-repository-package (pkg &optional stream)
   "Build and install single repository package PKG for STREAM.
 Returns a result plist with `:status', `:pkg', `:from', `:to', `:desc',
 or `:error' on failure."
-  (arch-elpa--ensure-recipes-loaded)
+  (arch-elp--ensure-recipes-loaded)
   (let* ((pkg-sym (if (symbolp pkg) pkg (intern (format "%s" pkg))))
          (pkg-name (symbol-name pkg-sym))
-         (recipe (arch-elpa--resolve-recipe pkg))
+         (recipe (arch-elp--resolve-recipe pkg))
          (effective-stream (or stream 'snapshot))
          (prev-desc (and (boundp 'package-alist) (cadr (assq pkg-sym package-alist))))
          (prev-ver (and prev-desc (package-version-join (package-desc-version prev-desc)))))
     (if (null recipe)
         (progn
-          (display-warning 'arch-elpa-bootstrap
+          (display-warning 'arch-elp-bootstrap
                            (format "Skipping %s: no recipe found in repository" pkg-name))
           (list :status :failed :pkg pkg-sym :error "No recipe found in repository"))
-      (let* ((temp-dir (make-temp-file "arch-elpa-repo-" t))
+      (let* ((temp-dir (make-temp-file "arch-elp-repo-" t))
              (build-dir (expand-file-name "build" temp-dir))
-             (clean-hash (arch-elpa--repo-clean-hash recipe))
+             (clean-hash (arch-elp--repo-clean-hash recipe))
              (elpaish-sign-packages nil))
         (unwind-protect
             (condition-case err
@@ -1137,14 +1137,14 @@ or `:error' on failure."
                       (let ((err-msg (or (and (boundp 'elpaish--last-build-error)
                                               elpaish--last-build-error)
                                          "Build produced no artifact")))
-                        (display-warning 'arch-elpa-bootstrap
+                        (display-warning 'arch-elp-bootstrap
                                          (format "Failed to build %s: %s" pkg-name err-msg)
                                          :error)
                         (list :status :failed :pkg pkg-sym :error err-msg))
-                    (arch-elpa--install-built-artifact
+                    (arch-elp--install-built-artifact
                      pkg-sym artifact recipe prev-ver clean-hash effective-stream t)))
               (error
-               (display-warning 'arch-elpa-bootstrap
+               (display-warning 'arch-elp-bootstrap
                                 (format "Failed %s: %s" pkg-name (error-message-string err))
                                 :error)
                (list :status :failed :pkg pkg-sym :error (error-message-string err))))
@@ -1153,7 +1153,7 @@ or `:error' on failure."
 
 ;;; Core Single Package Processor
 
-(defun arch-elpa--process-package (pkg &optional action refresh)
+(defun arch-elp--process-package (pkg &optional action refresh)
   "Perform single package PKG operation for ACTION.
 ACTION may be `upgrade' (default), `install', or `reinstall'.
 When REFRESH is non-nil, refresh package archives first."
@@ -1163,21 +1163,21 @@ When REFRESH is non-nil, refresh package archives first."
   (when refresh
     (package-refresh-contents))
   (let* ((act (or action 'upgrade))
-         (arch-commit (arch-elpa--archive-commit
+         (arch-commit (arch-elp--archive-commit
                        (and (boundp 'package-archive-contents)
                             (listp package-archive-contents)
                             (cadr (assq pkg package-archive-contents)))))
          (finalize-desc
           (lambda (desc &optional reload)
-            (arch-elpa--write-installed-commit desc arch-commit nil)
+            (arch-elp--write-installed-commit desc arch-commit nil)
             (when reload
-              (arch-elpa--reload-previously-loaded desc))))
+              (arch-elp--reload-previously-loaded desc))))
          (install-fresh
           (lambda ()
             (package-install pkg)
             (funcall finalize-desc (cadr (assq pkg package-alist)) t)
             (let ((res (list :status :installed :pkg pkg)))
-              (arch-elpa--run-package-updated-hooks pkg 'installed res)
+              (arch-elp--run-package-updated-hooks pkg 'installed res)
               res))))
     (condition-case err
         (pcase act
@@ -1195,7 +1195,7 @@ When REFRESH is non-nil, refresh package archives first."
                                   (package-version-join (package-desc-version new-desc))))
                     (res (list :status :upgraded :pkg pkg :from prev-ver :to new-ver)))
                (funcall finalize-desc new-desc t)
-               (arch-elpa--run-package-updated-hooks pkg 'upgraded res)
+               (arch-elp--run-package-updated-hooks pkg 'upgraded res)
                res)))
           ('install
            (if (package-installed-p pkg)
@@ -1206,7 +1206,7 @@ When REFRESH is non-nil, refresh package archives first."
             ((not (package-installed-p pkg))
              (funcall install-fresh))
             ((and arch-commit
-                  (arch-elpa--commit-matches-p pkg arch-commit))
+                  (arch-elp--commit-matches-p pkg arch-commit))
              (list :status :up-to-date :pkg pkg))
             ((fboundp 'package-upgrade)
              (let* ((installed-desc (cadr (assq pkg package-alist)))
@@ -1220,7 +1220,7 @@ When REFRESH is non-nil, refresh package archives first."
                             (to-str (and new-ver (package-version-join new-ver)))
                             (res (list :status :upgraded :pkg pkg :from from-str :to to-str)))
                        (funcall finalize-desc new-desc nil)
-                       (arch-elpa--run-package-updated-hooks pkg 'upgraded res)
+                       (arch-elp--run-package-updated-hooks pkg 'upgraded res)
                        res))
                  (user-error
                   (let ((arch-desc (cadr (assq pkg package-archive-contents))))
@@ -1244,7 +1244,7 @@ When REFRESH is non-nil, refresh package archives first."
                                       :pkg pkg
                                       :from (package-version-join inst-ver)
                                       :to (package-version-join arch-ver))))
-                       (arch-elpa--run-package-updated-hooks pkg 'upgraded res)
+                       (arch-elp--run-package-updated-hooks pkg 'upgraded res)
                        res))
                  (list :status :up-to-date :pkg pkg)))))))
       (error
@@ -1252,33 +1252,33 @@ When REFRESH is non-nil, refresh package archives first."
 
 ;;; Summary & Logging Helpers
 
-(defun arch-elpa--format-duration (seconds)
+(defun arch-elp--format-duration (seconds)
   "Format duration SECONDS as a concise human-readable string."
   (let ((secs (max 0.0 (or seconds 0.0))))
     (if (>= secs 60.0)
         (format "%dm %.1fs" (/ (truncate secs) 60) (mod secs 60.0))
       (format "%.2fs" secs))))
 
-(defun arch-elpa--log-item-result (idx total pkg res)
+(defun arch-elp--log-item-result (idx total pkg res)
   "Emit concise progress message for RES of PKG at IDX of TOTAL."
   (pcase (plist-get res :status)
     (:installed
-     (message "[arch-elpa] [%d/%d] Installed %s (activated)" idx total pkg))
+     (message "[arch-elp] [%d/%d] Installed %s (activated)" idx total pkg))
     (:upgraded
      (if (and (plist-get res :from) (plist-get res :to))
-         (message "[arch-elpa] [%d/%d] Upgraded %s from %s to %s (reloaded)"
+         (message "[arch-elp] [%d/%d] Upgraded %s from %s to %s (reloaded)"
                   idx total pkg (plist-get res :from) (plist-get res :to))
-       (message "[arch-elpa] [%d/%d] Upgraded %s (reloaded)" idx total pkg)))
+       (message "[arch-elp] [%d/%d] Upgraded %s (reloaded)" idx total pkg)))
     (:failed
-     (display-warning 'arch-elpa-bootstrap
+     (display-warning 'arch-elp-bootstrap
                       (format "[%d/%d] Failed %s: %s"
                               idx total pkg (plist-get res :error))
                       :error))
     (_
-     (when arch-elpa-verbose
-       (message "[arch-elpa] [%d/%d] %s is up to date" idx total pkg)))))
+     (when arch-elp-verbose
+       (message "[arch-elp] [%d/%d] %s is up to date" idx total pkg)))))
 
-(defun arch-elpa--report-summary (res-list action &optional stats)
+(defun arch-elp--report-summary (res-list action &optional stats)
   "Display summary message for RES-LIST, ACTION, and optional timing STATS."
   (let ((installed nil)
         (upgraded nil)
@@ -1292,15 +1292,15 @@ When REFRESH is non-nil, refresh package archives first."
         (timing-suffix
          (if (and stats (plist-get stats :wall-time))
              (format " [wall: %s, actual: %s, wait: %s]%s"
-                     (arch-elpa--format-duration (plist-get stats :wall-time))
-                     (arch-elpa--format-duration (plist-get stats :actual-time))
-                     (arch-elpa--format-duration (plist-get stats :wait-time))
+                     (arch-elp--format-duration (plist-get stats :wall-time))
+                     (arch-elp--format-duration (plist-get stats :actual-time))
+                     (arch-elp--format-duration (plist-get stats :wait-time))
                      (if (and (plist-member stats :main-time)
                               (plist-member stats :sprite-time))
                          (format " [active: %s, main: %s, sprites: %s]"
-                                 (arch-elpa--format-duration (plist-get stats :active-wall-time))
-                                 (arch-elpa--format-duration (plist-get stats :main-time))
-                                 (arch-elpa--format-duration (plist-get stats :sprite-time)))
+                                 (arch-elp--format-duration (plist-get stats :active-wall-time))
+                                 (arch-elp--format-duration (plist-get stats :main-time))
+                                 (arch-elp--format-duration (plist-get stats :sprite-time)))
                        ""))
            "")))
     (dolist (res res-list)
@@ -1330,28 +1330,28 @@ When REFRESH is non-nil, refresh package archives first."
               parts))
       (cond
        ((and (null upgraded) (null installed) (null failed))
-        (message "[arch-elpa] %s complete: all %d package(s) up to date.%s"
+        (message "[arch-elp] %s complete: all %d package(s) up to date.%s"
                  op-label up-to-date timing-suffix))
        (failed
-        (display-warning 'arch-elpa-bootstrap
+        (display-warning 'arch-elp-bootstrap
                          (format "%s complete: %s.%s"
                                  op-label
                                  (string-join (nreverse parts) ", ")
                                  timing-suffix)))
        (t
-        (message "[arch-elpa] %s complete: %s.%s"
+        (message "[arch-elp] %s complete: %s.%s"
                  op-label (string-join (nreverse parts) ", ") timing-suffix))))))
 
 ;;; Cooperative Sync & Background Batch Runners
 
-(defvar arch-elpa--refresh-archives-process nil
+(defvar arch-elp--refresh-archives-process nil
   "Batch subprocess refreshing ELPA archive contents, or nil.")
 
-(defvar arch-elpa--refresh-archives-callbacks nil
-  "Callbacks waiting for `arch-elpa--refresh-archives-process'.
+(defvar arch-elp--refresh-archives-callbacks nil
+  "Callbacks waiting for `arch-elp--refresh-archives-process'.
 Each is called with (ERR).")
 
-(defun arch-elpa--refresh-archives-command ()
+(defun arch-elp--refresh-archives-command ()
   "Return the command line for a batch Emacs refreshing package archives."
   (list (expand-file-name invocation-name invocation-directory)
         "--batch" "-Q"
@@ -1366,12 +1366,12 @@ Each is called with (ERR).")
                    (package-initialize t)
                    (package-refresh-contents)))))
 
-(defun arch-elpa--refresh-archives-sentinel (process _event)
+(defun arch-elp--refresh-archives-sentinel (process _event)
   "Finish an asynchronous archive refresh when PROCESS exits."
   (unless (process-live-p process)
-    (setq arch-elpa--refresh-archives-process nil)
-    (let ((callbacks (prog1 (nreverse arch-elpa--refresh-archives-callbacks)
-                       (setq arch-elpa--refresh-archives-callbacks nil)))
+    (setq arch-elp--refresh-archives-process nil)
+    (let ((callbacks (prog1 (nreverse arch-elp--refresh-archives-callbacks)
+                       (setq arch-elp--refresh-archives-callbacks nil)))
           (err (unless (zerop (process-exit-status process))
                  (format "package archive refresh failed (see %s)"
                          (buffer-name (process-buffer process))))))
@@ -1384,52 +1384,52 @@ Each is called with (ERR).")
       (dolist (cb callbacks)
         (funcall cb err)))))
 
-(defun arch-elpa-refresh-archives-async (callback)
+(defun arch-elp-refresh-archives-async (callback)
   "Refresh ELPA archive contents in a batch subprocess and call CALLBACK.
 CALLBACK is invoked with (ERR), where ERR is nil on success or an error
 message string on failure.  Reuses an in-flight refresh process."
   (when callback
-    (push callback arch-elpa--refresh-archives-callbacks))
-  (if (process-live-p arch-elpa--refresh-archives-process)
-      arch-elpa--refresh-archives-process
-    (setq arch-elpa--refresh-archives-process
-          (make-process :name "arch-elpa-refresh-archives"
-                        :buffer (get-buffer-create " *arch-elpa-refresh-archives*")
-                        :command (arch-elpa--refresh-archives-command)
+    (push callback arch-elp--refresh-archives-callbacks))
+  (if (process-live-p arch-elp--refresh-archives-process)
+      arch-elp--refresh-archives-process
+    (setq arch-elp--refresh-archives-process
+          (make-process :name "arch-elp-refresh-archives"
+                        :buffer (get-buffer-create " *arch-elp-refresh-archives*")
+                        :command (arch-elp--refresh-archives-command)
                         :connection-type 'pipe
                         :noquery t
-                        :sentinel #'arch-elpa--refresh-archives-sentinel))))
+                        :sentinel #'arch-elp--refresh-archives-sentinel))))
 
-(defun arch-elpa--ensure-archives-initialized (refresh &optional action)
+(defun arch-elp--ensure-archives-initialized (refresh &optional action)
   "Initialize `package.el' and refresh archives for ACTION when REFRESH or empty."
   (unless (bound-and-true-p package-archive-contents)
     (package-initialize))
   (when (or refresh (eq action 'upgrade) (null package-archive-contents))
-    (message "[arch-elpa] Refreshing package archive contents...")
+    (message "[arch-elp] Refreshing package archive contents...")
     (package-refresh-contents)))
 
-(cl-defun arch-elpa--do-packages (pkgs &key (action 'upgrade) refresh)
+(cl-defun arch-elp--do-packages (pkgs &key (action 'upgrade) refresh)
   "Perform package operation ACTION for PKGS synchronously.
 If REFRESH is non-nil, call `package-refresh-contents' first."
   (let ((target-pkgs (if (eq action 'install)
                          (seq-remove #'package-installed-p pkgs)
                        pkgs)))
     (unless (and (eq action 'install) (null target-pkgs))
-      (arch-elpa--ensure-archives-initialized refresh action)
+      (arch-elp--ensure-archives-initialized refresh action)
       (let ((results nil)
             (total (length target-pkgs))
             (idx 0))
         (dolist (pkg target-pkgs)
           (cl-incf idx)
-          (let ((res (arch-elpa--process-package pkg action nil)))
+          (let ((res (arch-elp--process-package pkg action nil)))
             (push res results)
-            (arch-elpa--log-item-result idx total pkg res)))
+            (arch-elp--log-item-result idx total pkg res)))
         (let ((final-res (nreverse results)))
-          (arch-elpa--report-summary final-res action)
-          (run-hook-with-args 'arch-elpa-bootstrap-finished-functions final-res action)
+          (arch-elp--report-summary final-res action)
+          (run-hook-with-args 'arch-elp-bootstrap-finished-functions final-res action)
           final-res)))))
 
-(defun arch-elpa--remote-eval-form (pkg action parent-user-dir parent-archives refresh)
+(defun arch-elp--remote-eval-form (pkg action parent-user-dir parent-archives refresh)
   "Generate Lisp form for remote sprite execution of PKG with ACTION.
 PARENT-USER-DIR and PARENT-ARCHIVES configure the worker environment.
 If REFRESH is non-nil, refreshes package contents remotely."
@@ -1437,10 +1437,10 @@ If REFRESH is non-nil, refreshes package contents remotely."
      (eval-when-compile (require 'package))
      (let ((package-user-dir ,parent-user-dir)
            (package-archives ',parent-archives))
-       (require 'arch-elpa-bootstrap)
-       (arch-elpa--process-package ',pkg ',action ,refresh))))
+       (require 'arch-elp-bootstrap)
+       (arch-elp--process-package ',pkg ',action ,refresh))))
 
-(defun arch-elpa--on-async-complete (res-list action callback)
+(defun arch-elp--on-async-complete (res-list action callback)
   "Activate updated packages from RES-LIST for ACTION and invoke CALLBACK."
   (condition-case nil
       (if (fboundp 'package-read-all-archive-contents)
@@ -1453,17 +1453,17 @@ If REFRESH is non-nil, refreshes package contents remotely."
         (condition-case nil
             (progn
               (package-activate pkg)
-              (arch-elpa--reload-previously-loaded (cadr (assq pkg package-alist))))
+              (arch-elp--reload-previously-loaded (cadr (assq pkg package-alist))))
           (error nil))
-        (arch-elpa--run-package-updated-hooks
+        (arch-elp--run-package-updated-hooks
          pkg
          (if (eq (plist-get res :status) :installed) 'installed 'upgraded)
          res))))
-  (arch-elpa--report-summary res-list action)
-  (run-hook-with-args 'arch-elpa-bootstrap-finished-functions res-list action)
+  (arch-elp--report-summary res-list action)
+  (run-hook-with-args 'arch-elp-bootstrap-finished-functions res-list action)
   (when callback (funcall callback res-list)))
 
-(cl-defun arch-elpa--do-packages-async (pkgs &key (action 'upgrade) refresh concurrency delay pool-size callback)
+(cl-defun arch-elp--do-packages-async (pkgs &key (action 'upgrade) refresh concurrency delay pool-size callback)
   "Perform package operation ACTION for PKGS asynchronously in the background.
 Uses cooperative `run-at-time' stepping (without displaying progress UI),
 or `sprite-pool-mapcar' when POOL-SIZE is set and loaded.  Calls CALLBACK
@@ -1484,18 +1484,18 @@ when complete and returns a cancellation handle function."
              (parent-archives package-archives)
              (future (sprite-pool-mapcar
                       (lambda (pkg)
-                        (arch-elpa--remote-eval-form
+                        (arch-elp--remote-eval-form
                          pkg action parent-user-dir parent-archives refresh))
                       target-pkgs
                       :pool-size pool-size
                       :async t)))
-        (message "[arch-elpa] %s %d package(s) asynchronously via sprite pool..."
+        (message "[arch-elp] %s %d package(s) asynchronously via sprite pool..."
                  (if (eq action 'install) "Installing" "Bootstrapping")
                  (length target-pkgs))
         (sprite-future-then
          future
          (lambda (res-list)
-           (arch-elpa--on-async-complete res-list action callback)))
+           (arch-elp--on-async-complete res-list action callback)))
         (lambda (&optional _)
           (when (and (fboundp 'sprite-future-cancel)
                      (fboundp 'sprite-future-p)
@@ -1508,7 +1508,7 @@ when complete and returns a cancellation handle function."
              (total (length queue))
              (idx 0)
              (results nil)
-             (step-delay (or delay arch-elpa-yield-delay 0.1))
+             (step-delay (or delay arch-elp-yield-delay 0.1))
              (timer nil)
              (cancelled nil)
              (step-fn nil)
@@ -1518,13 +1518,13 @@ when complete and returns a cancellation handle function."
                 (when (timerp timer)
                   (cancel-timer timer)
                   (setq timer nil))
-                (setq arch-elpa--active-cancel-handle nil)))
+                (setq arch-elp--active-cancel-handle nil)))
              (start-stepping
               (lambda ()
-                (message "[arch-elpa] %s %d package(s) asynchronously..."
+                (message "[arch-elp] %s %d package(s) asynchronously..."
                          (if (eq action 'install) "Installing" "Bootstrapping")
                          total)
-                (setq arch-elpa--active-cancel-handle cancel-fn)
+                (setq arch-elp--active-cancel-handle cancel-fn)
                 (setq timer (run-at-time 0 nil step-fn)))))
         (setq step-fn
               (lambda ()
@@ -1532,28 +1532,28 @@ when complete and returns a cancellation handle function."
                 (unless cancelled
                   (if queue
                       (let* ((pkg (pop queue))
-                             (res (arch-elpa--process-package pkg action nil)))
+                             (res (arch-elp--process-package pkg action nil)))
                         (cl-incf idx)
                         (push res results)
-                        (arch-elpa--log-item-result idx total pkg res)
+                        (arch-elp--log-item-result idx total pkg res)
                         (setq timer (run-at-time step-delay nil step-fn)))
-                    (setq arch-elpa--active-cancel-handle nil)
+                    (setq arch-elp--active-cancel-handle nil)
                     (let ((final-res (nreverse results)))
-                      (arch-elpa--report-summary final-res action)
-                      (run-hook-with-args 'arch-elpa-bootstrap-finished-functions
+                      (arch-elp--report-summary final-res action)
+                      (run-hook-with-args 'arch-elp-bootstrap-finished-functions
                                           final-res action)
                       (when callback (funcall callback final-res)))))))
         (if (or refresh (null package-archive-contents))
             (progn
-              (message "[arch-elpa] Refreshing package archive contents asynchronously...")
-              (setq arch-elpa--active-cancel-handle cancel-fn)
-              (arch-elpa-refresh-archives-async
+              (message "[arch-elp] Refreshing package archive contents asynchronously...")
+              (setq arch-elp--active-cancel-handle cancel-fn)
+              (arch-elp-refresh-archives-async
                (lambda (err)
                  (unless cancelled
                    (if err
                        (progn
-                         (setq arch-elpa--active-cancel-handle nil)
-                         (message "[arch-elpa] Archive refresh failed: %s" err)
+                         (setq arch-elp--active-cancel-handle nil)
+                         (message "[arch-elp] Archive refresh failed: %s" err)
                          (when callback
                            (funcall callback (list (list :status :failed :error err)))))
                      (funcall start-stepping))))))
@@ -1561,20 +1561,20 @@ when complete and returns a cancellation handle function."
         cancel-fn)))))
 
 ;;;###autoload
-(defun arch-elpa-cancel ()
+(defun arch-elp-cancel ()
   "Cancel any in-flight asynchronous ELPA package operation."
   (interactive)
-  (let ((handle arch-elpa--active-cancel-handle))
-    (setq arch-elpa--active-cancel-handle nil)
+  (let ((handle arch-elp--active-cancel-handle))
+    (setq arch-elp--active-cancel-handle nil)
     (when (functionp handle)
       (ignore-errors (funcall handle :cancel)))))
 
 ;;; Interactive Progress Mode & Helpers
 
-(defun arch-elpa--insert-version-link (pkg ver)
+(defun arch-elp--insert-version-link (pkg ver)
   "Insert VER as a Dired button for PKG if installed directory exists."
   (if (and ver (stringp ver) (not (string= ver "not installed")))
-      (if-let* ((dir (arch-elpa--package-install-dir pkg ver)))
+      (if-let* ((dir (arch-elp--package-install-dir pkg ver)))
           (insert-button ver
                          'action (lambda (_) (dired dir))
                          'help-echo (format "Open %s in Dired" dir)
@@ -1582,7 +1582,7 @@ when complete and returns a cancellation handle function."
         (insert ver))
     (insert (or ver ""))))
 
-(defun arch-elpa--package-source (pkg)
+(defun arch-elp--package-source (pkg)
   "Return repository source archive string for PKG if known."
   (or (when-let* ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist))))
                   ((package-desc-p desc)))
@@ -1598,13 +1598,13 @@ when complete and returns a cancellation handle function."
                      (map-elt elpaish-registry pkg)))
         "elpaish")))
 
-(defun arch-elpa--display-progress-buffer (buffer)
+(defun arch-elp--display-progress-buffer (buffer)
   "Display or bury progress BUFFER according to `arch-bury-progress-buffers'."
   (if (bound-and-true-p arch-bury-progress-buffers)
       (bury-buffer buffer)
     (display-buffer buffer)))
 
-(defun arch-elpa--rejection-message (reject-val)
+(defun arch-elp--rejection-message (reject-val)
   "Return a concise string describing sprite rejection REJECT-VAL."
   (cond
    ((stringp reject-val) reject-val)
@@ -1616,7 +1616,7 @@ when complete and returns a cancellation handle function."
 
 ;;; `hitl-plan' Domain & Drivers for ELPA Lifecycle
 
-(defun arch-elpa--archive-mtime (name)
+(defun arch-elp--archive-mtime (name)
   "Return formatted modification time of archive NAME's local contents, or nil."
   (when (and name (boundp 'package-user-dir) (stringp package-user-dir))
     (let ((content-file (expand-file-name
@@ -1627,8 +1627,8 @@ when complete and returns a cancellation handle function."
                             (file-attribute-modification-time
                              (file-attributes content-file)))))))
 
-(defun arch-elpa--plan-format-target (target)
-  "Return (SOURCE . LABEL) columns for an `arch-elpa' `hitl-plan' TARGET."
+(defun arch-elp--plan-format-target (target)
+  "Return (SOURCE . LABEL) columns for an `arch-elp' `hitl-plan' TARGET."
   (pcase (plist-get target :kind)
     ('refresh
      (if-let* ((name (plist-get target :archive)))
@@ -1646,7 +1646,7 @@ when complete and returns a cancellation handle function."
     ('quickstart (cons "quickstart" "Refresh package quickstart and clean stale packages"))
     (_
      (let* ((pkg (plist-get target :pkg))
-            (src (or (arch-elpa--package-source pkg) "elpa"))
+            (src (or (arch-elp--package-source pkg) "elpa"))
             (from (plist-get target :from))
             (to (plist-get target :to))
             (ver-str (cond
@@ -1657,7 +1657,7 @@ when complete and returns a cancellation handle function."
                       (t nil))))
        (cons src (if ver-str (format "%s (%s)" pkg ver-str) (format "%s" pkg)))))))
 
-(defun arch-elpa--plan-visit-target (target &optional other-window)
+(defun arch-elp--plan-visit-target (target &optional other-window)
   "Open installed directory, local ELPAish repo, or info for TARGET."
   (pcase (plist-get target :kind)
     ((or 'refresh 'quickstart) nil)
@@ -1665,7 +1665,7 @@ when complete and returns a cancellation handle function."
      (let* ((pkg (plist-get target :pkg))
             (desc (and (boundp 'package-alist) (cadr (assq pkg package-alist))))
             (inst-dir (and desc (package-desc-dir desc)))
-            (recipe (arch-elpa--resolve-recipe pkg))
+            (recipe (arch-elp--resolve-recipe pkg))
             (repo-dir (and recipe (fboundp 'elpaish--local-repo-path)
                            (elpaish--local-repo-path recipe)))
             (dir (or (and inst-dir (file-directory-p inst-dir) inst-dir)
@@ -1674,24 +1674,24 @@ when complete and returns a cancellation handle function."
         (dir
          (if other-window (dired-other-window dir) (dired dir))
          t)
-        ((fboundp 'arch-elpa-show-info)
-         (arch-elpa-show-info pkg)
+        ((fboundp 'arch-elp-show-info)
+         (arch-elp-show-info pkg)
          t))))))
 
-(defun arch-elpa--plan-format-summary (plan)
-  "Return extra summary lines for `arch-elpa' PLAN."
-  (let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
+(defun arch-elp--plan-format-summary (plan)
+  "Return extra summary lines for `arch-elp' PLAN."
+  (let* ((session (map-elt arch-elp--plan-sessions (hitl-plan-id plan)))
          (sprite-times (and session (plist-get session :sprite-times))))
     (when (and (hash-table-p sprite-times) (> (hash-table-count sprite-times) 0))
       (let ((parts (seq-map (lambda (k)
                               (format "%s: %s" k
-                                      (arch-elpa--format-duration (map-elt sprite-times k))))
+                                      (arch-elp--format-duration (map-elt sprite-times k))))
                             (sort (map-keys sprite-times) #'string<))))
         (list (cons "Sprites" parts))))))
 
-(defun arch-elpa--plan-session (plan)
-  "Return or initialize the runtime session plist for `arch-elpa' PLAN."
-  (or (map-elt arch-elpa--plan-sessions (hitl-plan-id plan))
+(defun arch-elp--plan-session (plan)
+  "Return or initialize the runtime session plist for `arch-elp' PLAN."
+  (or (map-elt arch-elp--plan-sessions (hitl-plan-id plan))
       (let ((session (list :plan plan
                            :action 'upgrade
                            :stream 'snapshot
@@ -1703,19 +1703,19 @@ when complete and returns a cancellation handle function."
                            :idle-targets nil
                            :targets-requested 0
                            :targets-initialized nil)))
-        (setf (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)) session)
+        (setf (map-elt arch-elp--plan-sessions (hitl-plan-id plan)) session)
         session)))
 
-(defun arch-elpa--plan-record-result (session res)
+(defun arch-elp--plan-record-result (session res)
   "Append RES to SESSION's results list."
   (when res
     (let ((results (plist-get session :results)))
       (setf (plist-get session :results) (cons res results))
-      (setf (map-elt arch-elpa--plan-sessions
+      (setf (map-elt arch-elp--plan-sessions
                      (hitl-plan-id (plist-get session :plan)))
             session))))
 
-(defun arch-elpa--plan-ensure-targets (plan session remaining-count)
+(defun arch-elp--plan-ensure-targets (plan session remaining-count)
   "Acquire sprite build targets for repo-install in PLAN and SESSION."
   (let* ((stats (hitl-plan-async-stats plan))
          (cur-workers (or (plist-get stats :concurrency)
@@ -1745,19 +1745,19 @@ when complete and returns a cancellation handle function."
             (setf (plist-get session :leased-targets) leased
                   (plist-get session :idle-targets) idle)))))))
 
-(defvar arch-elpa--download-callbacks (make-hash-table :test #'equal)
+(defvar arch-elp--download-callbacks (make-hash-table :test #'equal)
   "Map of active `(ARCHIVE . FILE)' download entries to completion callbacks.")
 
-(defun arch-elpa--on-download-progress (entry)
+(defun arch-elp--on-download-progress (entry)
   "Invoke and remove the registered completion callback for downloaded ENTRY."
-  (when-let* ((cb (map-elt arch-elpa--download-callbacks entry)))
-    (map-delete arch-elpa--download-callbacks entry)
-    (when (zerop (hash-table-count arch-elpa--download-callbacks))
+  (when-let* ((cb (map-elt arch-elp--download-callbacks entry)))
+    (map-delete arch-elp--download-callbacks entry)
+    (when (zerop (hash-table-count arch-elp--download-callbacks))
       (advice-remove 'package--update-downloads-in-progress
-                     #'arch-elpa--on-download-progress))
+                     #'arch-elp--on-download-progress))
     (funcall cb)))
 
-(defun arch-elpa--ensure-keyring ()
+(defun arch-elp--ensure-keyring ()
   "Ensure `package-user-dir' exists and import default ELPA keyring."
   (unless (file-exists-p package-user-dir)
     (make-directory package-user-dir t))
@@ -1765,34 +1765,34 @@ when complete and returns a cancellation handle function."
     (when (and (package-check-signature) (file-exists-p default-keyring))
       (ignore-errors (package-import-keyring default-keyring)))))
 
-(defun arch-elpa--plan-refresh-package-targets (plan)
+(defun arch-elp--plan-refresh-package-targets (plan)
   "Update `:to' on pending package steps in PLAN from `package-archive-contents'."
   (dolist (step (hitl-plan-steps plan))
     (when (eq (hitl-plan-step-status step) 'pending)
       (let* ((target (hitl-plan-step-target step))
              (pkg (plist-get target :pkg)))
         (when pkg
-          (when-let* ((ver (arch-elpa--archive-version pkg)))
+          (when-let* ((ver (arch-elp--archive-version pkg)))
             (setf (hitl-plan-step-target step)
                   (plist-put (copy-sequence target) :to ver))))))))
 
-(defun arch-elpa--plan-finish-archive-step (plan step name)
+(defun arch-elp--plan-finish-archive-step (plan step name)
   "Record updated mtime for archive NAME on STEP and refresh targets in PLAN."
-  (let ((new-mtime (arch-elpa--archive-mtime name)))
+  (let ((new-mtime (arch-elp--archive-mtime name)))
     (when new-mtime
       (setf (hitl-plan-step-target step)
             (plist-put (copy-sequence (hitl-plan-step-target step))
                        :to-mtime new-mtime)))
-    (arch-elpa--plan-refresh-package-targets plan)
+    (arch-elp--plan-refresh-package-targets plan)
     new-mtime))
 
-(defun arch-elpa--plan-op-refresh ()
+(defun arch-elp--plan-op-refresh ()
   "Execute `refresh-archives' operation for current `hitl-plan' step."
   (let* ((plan hitl-plan-current-plan)
          (step hitl-plan-current-step)
          (step-id (hitl-plan-step-id step))
          (target hitl-plan-current-target)
-         (session (arch-elpa--plan-session plan))
+         (session (arch-elp--plan-session plan))
          (refresh (plist-get target :refresh))
          (action (or (plist-get session :action) 'upgrade))
          (sync (plist-get session :sync))
@@ -1807,21 +1807,21 @@ when complete and returns a cancellation handle function."
       (package-initialize))
     (if (not refresh)
         (hitl-plan-skip "skipped")
-      (arch-elpa--ensure-keyring)
+      (arch-elp--ensure-keyring)
       (let ((archive (or (and name (assoc name package-archives))
                          (and name url (cons name url)))))
         (cond
          ((null archive)
           (let ((inhibit-quit t) (quit-flag nil))
             (package-refresh-contents))
-          (arch-elpa--plan-refresh-package-targets plan)
+          (arch-elp--plan-refresh-package-targets plan)
           t)
          (sync
           (let ((inhibit-quit t) (quit-flag nil))
             (package--download-one-archive archive "archive-contents" nil)
             (package-read-all-archive-contents)
             (package--build-compatibility-table))
-          (arch-elpa--plan-finish-archive-step plan step name)
+          (arch-elp--plan-finish-archive-step plan step name)
           t)
          (t
           (let* ((target-entry (cons archive "archive-contents"))
@@ -1833,12 +1833,12 @@ when complete and returns a cancellation handle function."
                  (completed-sync nil)
                  (cleanup (lambda ()
                             (map-delete active-downloads step-id)
-                            (map-delete arch-elpa--download-callbacks target-entry)
-                            (when (zerop (hash-table-count arch-elpa--download-callbacks))
+                            (map-delete arch-elp--download-callbacks target-entry)
+                            (when (zerop (hash-table-count arch-elp--download-callbacks))
                               (advice-remove 'package--update-downloads-in-progress
-                                             #'arch-elpa--on-download-progress)))))
+                                             #'arch-elp--on-download-progress)))))
             (setf (map-elt active-downloads step-id) target-entry)
-            (setf (map-elt arch-elpa--download-callbacks target-entry)
+            (setf (map-elt arch-elp--download-callbacks target-entry)
                   (lambda ()
                     (map-delete active-downloads step-id)
                     (if in-dispatch
@@ -1855,12 +1855,12 @@ when complete and returns a cancellation handle function."
                             (ignore-errors
                               (package-read-all-archive-contents)
                               (package--build-compatibility-table)))
-                          (let ((new-mtime (arch-elpa--plan-finish-archive-step plan step name)))
+                          (let ((new-mtime (arch-elp--plan-finish-archive-step plan step name)))
                             (hitl-plan-complete-step
                              plan step-id 'done
                              (or new-mtime "updated"))))))))
             (advice-add 'package--update-downloads-in-progress
-                        :after #'arch-elpa--on-download-progress)
+                        :after #'arch-elp--on-download-progress)
             (condition-case err
                 (package--download-one-archive archive "archive-contents" t)
               (error
@@ -1873,16 +1873,16 @@ when complete and returns a cancellation handle function."
                      (member target-entry package--downloads-in-progress))
                 (hitl-plan-async (format "downloading %s" name))
               (funcall cleanup)
-              (arch-elpa--plan-finish-archive-step plan step name)
+              (arch-elp--plan-finish-archive-step plan step name)
               t))))))))
 
-(defun arch-elpa--plan-op-package (action)
+(defun arch-elp--plan-op-package (action)
   "Execute package ACTION for the current step.
 ACTION is `install', `upgrade', `reinstall', or `remove'."
   (let* ((plan hitl-plan-current-plan)
          (step hitl-plan-current-step)
          (target hitl-plan-current-target)
-         (session (arch-elpa--plan-session plan))
+         (session (arch-elp--plan-session plan))
          (pkg (plist-get target :pkg))
          (force (or (plist-get target :force) (plist-get session :force)))
          (eff-act (if (and force (eq action 'upgrade)) 'reinstall action))
@@ -1898,19 +1898,19 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
           (if (null desc)
               (hitl-plan-skip "not installed")
             (package-delete desc)
-            (when (require 'arch-elpa-setup nil t)
-              (arch-elpa-setup-handle-package-event pkg 'removed))
+            (when (require 'arch-elp-setup nil t)
+              (arch-elp-setup-handle-package-event pkg 'removed))
             (let ((res (list :status :removed :pkg pkg)))
-              (arch-elpa--plan-record-result session res)
+              (arch-elp--plan-record-result session res)
               t)))
-      (let* ((ver (arch-elpa--installed-version pkg))
-             (ts (arch-elpa--package-previous-timestamps pkg ver))
-             (raw-res (arch-elpa--process-package pkg eff-act nil))
+      (let* ((ver (arch-elp--installed-version pkg))
+             (ts (arch-elp--package-previous-timestamps pkg ver))
+             (raw-res (arch-elp--process-package pkg eff-act nil))
              (res (append raw-res ts))
              (status (plist-get res :status))
              (utd (memq status '(:up-to-date :already-installed))))
-        (arch-elpa--plan-record-result session res)
-        (when-let* ((to-ver (or (plist-get res :to) (arch-elpa--installed-version pkg))))
+        (arch-elp--plan-record-result session res)
+        (when-let* ((to-ver (or (plist-get res :to) (arch-elp--installed-version pkg))))
           (setf (hitl-plan-step-target step)
                 (plist-put (copy-sequence target) :to to-ver)))
         (cond
@@ -1920,28 +1920,28 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
           (hitl-plan-skip "current"))
          (t t))))))
 
-(defun arch-elpa--plan-op-repo-install ()
+(defun arch-elp--plan-op-repo-install ()
   "Execute `repo-install' for current `hitl-plan' step (sprite-async or sync)."
   (let* ((plan hitl-plan-current-plan)
          (step hitl-plan-current-step)
          (step-id (hitl-plan-step-id step))
          (target hitl-plan-current-target)
-         (session (arch-elpa--plan-session plan))
+         (session (arch-elp--plan-session plan))
          (pkg (plist-get target :pkg))
          (stream (or (plist-get session :stream) 'snapshot))
          (force (or (plist-get target :force) (plist-get session :force)))
          (sync (plist-get session :sync))
          (sprite-async-p (and (not sync)
                               (fboundp 'elpaish-async-build-package-in-sprite))))
-    (if (and (not force) (arch-elpa--package-up-to-date-p pkg 'repo-install stream))
+    (if (and (not force) (arch-elp--package-up-to-date-p pkg 'repo-install stream))
         (progn
-          (arch-elpa--plan-record-result session (list :status :up-to-date :pkg pkg))
+          (arch-elp--plan-record-result session (list :status :up-to-date :pkg pkg))
           (hitl-plan-skip "current"))
       (if (not sprite-async-p)
-          (let* ((res (arch-elpa--process-repository-package pkg stream))
+          (let* ((res (arch-elp--process-repository-package pkg stream))
                  (status (plist-get res :status)))
-            (arch-elpa--plan-record-result session res)
-            (when-let* ((to-ver (or (plist-get res :to) (arch-elpa--installed-version pkg))))
+            (arch-elp--plan-record-result session res)
+            (when-let* ((to-ver (or (plist-get res :to) (arch-elp--installed-version pkg))))
               (setf (hitl-plan-step-target step)
                     (plist-put (copy-sequence target) :to to-ver)))
             (if (eq status :failed)
@@ -1949,9 +1949,9 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
               t))
         (let ((rem (seq-count (lambda (s) (eq (hitl-plan-step-status s) 'pending))
                               (hitl-plan-steps plan))))
-          (arch-elpa--plan-ensure-targets plan session rem))
-        (arch-elpa--ensure-recipes-loaded)
-        (let* ((recipe (arch-elpa--resolve-recipe pkg))
+          (arch-elp--plan-ensure-targets plan session rem))
+        (arch-elp--ensure-recipes-loaded)
+        (let* ((recipe (arch-elp--resolve-recipe pkg))
                (active-builds (plist-get session :active-builds))
                (leased (plist-get session :leased-targets))
                (idle (plist-get session :idle-targets))
@@ -1969,9 +1969,9 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
               (progn
                 (funcall release-target)
                 (let ((res (list :status :failed :pkg pkg :error "No recipe found in repository")))
-                  (arch-elpa--plan-record-result session res)
+                  (arch-elp--plan-record-result session res)
                   (error "No recipe found in repository")))
-            (let* ((clean-hash (arch-elpa--repo-clean-hash recipe))
+            (let* ((clean-hash (arch-elp--repo-clean-hash recipe))
                    (staging-dir (make-temp-file "elpaish-sprite-build-" t))
                    (cleanup-staging (lambda ()
                                       (when (and staging-dir (file-directory-p staging-dir))
@@ -2009,9 +2009,9 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                       (msg (cond ((eq st :failed) (plist-get res :error))
                                                  (utd "current")
                                                  (t (format "sprite: %s" skey)))))
-                                 (arch-elpa--plan-record-result session res)
+                                 (arch-elp--plan-record-result session res)
                                  (when-let* ((to-ver (or (plist-get res :to)
-                                                         (arch-elpa--installed-version pkg))))
+                                                         (arch-elp--installed-version pkg))))
                                    (setf (hitl-plan-step-target step)
                                          (plist-put (copy-sequence target) :to to-ver)))
                                  (hitl-plan-complete-step
@@ -2034,7 +2034,7 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                                  (prev-ver (and prev-desc
                                                                 (package-version-join
                                                                  (package-desc-version prev-desc)))))
-                                            (arch-elpa--install-built-artifact
+                                            (arch-elp--install-built-artifact
                                              pkg artifact recipe prev-ver clean-hash
                                              (or stream 'snapshot) t))
                                         (let ((stage (plist-get build-res :stage))
@@ -2054,19 +2054,19 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                 nil
                                 (lambda ()
                                   (list :status :failed :pkg pkg
-                                        :error (arch-elpa--rejection-message reject-val))))))
+                                        :error (arch-elp--rejection-message reject-val))))))
                     (hitl-plan-async (format "building in %s" (or sprite-target "sprite"))))
                 (funcall cleanup-staging)
                 (funcall release-target)
-                (arch-elpa--plan-record-result session fut)
+                (arch-elp--plan-record-result session fut)
                 (if (eq (plist-get fut :status) :failed)
                     (error "%s" (or (plist-get fut :error) "Build failed"))
                   t)))))))))
 
-(defun arch-elpa--plan-op-quickstart ()
+(defun arch-elp--plan-op-quickstart ()
   "Execute `:order-last' quickstart refresh and stale cleanup for current plan."
   (let* ((plan hitl-plan-current-plan)
-         (session (arch-elpa--plan-session plan))
+         (session (arch-elp--plan-session plan))
          (results (nreverse (copy-sequence (plist-get session :results))))
          (action (or (plist-get session :action) 'upgrade))
          (changed (seq-some (lambda (res)
@@ -2074,39 +2074,39 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                     '(:installed :upgraded :removed)))
                             results))
          (quickstart-enabled
-          (memq #'arch-elpa--on-bootstrap-finished
-                arch-elpa-bootstrap-finished-functions))
-         (arch-elpa-bootstrap-finished-functions
-          (remove #'arch-elpa--on-bootstrap-finished
-                  arch-elpa-bootstrap-finished-functions))
+          (memq #'arch-elp--on-bootstrap-finished
+                arch-elp-bootstrap-finished-functions))
+         (arch-elp-bootstrap-finished-functions
+          (remove #'arch-elp--on-bootstrap-finished
+                  arch-elp-bootstrap-finished-functions))
          (callback (plist-get session :callback)))
     (when (and changed quickstart-enabled)
-      (arch-elpa-flush-package-quickstart t))
+      (arch-elp-flush-package-quickstart t))
     (when changed
       (condition-case nil
-          (arch-elpa-clean-stale-packages t)
+          (arch-elp-clean-stale-packages t)
         (error nil)))
     (let ((stats (hitl-plan-async-stats plan)))
-      (when (eq arch-elpa--active-plan plan)
-        (setq arch-elpa--active-plan nil
-              arch-elpa--active-cancel-handle nil))
-      (arch-elpa--report-summary results action stats)
-      (run-hook-with-args 'arch-elpa-bootstrap-finished-functions results action)
+      (when (eq arch-elp--active-plan plan)
+        (setq arch-elp--active-plan nil
+              arch-elp--active-cancel-handle nil))
+      (arch-elp--report-summary results action stats)
+      (run-hook-with-args 'arch-elp-bootstrap-finished-functions results action)
       (when callback
         (funcall callback results)))
     (if changed t (hitl-plan-skip "no changes"))))
 
-(defun arch-elpa--plan-cancel-step (plan step)
-  "Cancel in-flight sprite build or archive download for STEP of `arch-elpa' PLAN."
-  (when-let* ((session (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)))
+(defun arch-elp--plan-cancel-step (plan step)
+  "Cancel in-flight sprite build or archive download for STEP of `arch-elp' PLAN."
+  (when-let* ((session (map-elt arch-elp--plan-sessions (hitl-plan-id plan)))
               (step-id (hitl-plan-step-id step)))
     (when-let* ((active-downloads (plist-get session :active-downloads))
                 (entry (map-elt active-downloads step-id)))
       (map-delete active-downloads step-id)
-      (map-delete arch-elpa--download-callbacks entry)
-      (when (zerop (hash-table-count arch-elpa--download-callbacks))
+      (map-delete arch-elp--download-callbacks entry)
+      (when (zerop (hash-table-count arch-elp--download-callbacks))
         (advice-remove 'package--update-downloads-in-progress
-                       #'arch-elpa--on-download-progress))
+                       #'arch-elp--on-download-progress))
       (when (boundp 'package--downloads-in-progress)
         (setq package--downloads-in-progress
               (remove entry package--downloads-in-progress))))
@@ -2125,8 +2125,8 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
         (setf (plist-get session :idle-targets)
               (cons tgt (plist-get session :idle-targets)))))))
 
-(defun arch-elpa--plan-recover-step (plan step)
-  "Mark failed STEP of `arch-elpa' PLAN for forced reinstall and reset it."
+(defun arch-elp--plan-recover-step (plan step)
+  "Mark failed STEP of `arch-elp' PLAN for forced reinstall and reset it."
   (let ((target (hitl-plan-step-target step)))
     (when (plist-get target :pkg)
       (setf (hitl-plan-step-target step)
@@ -2136,62 +2136,62 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
     (hitl-plan-save plan)
     (hitl-plan-ui-refresh-plan plan)))
 
-(hitl-plan-register-domain 'arch-elpa
+(hitl-plan-register-domain 'arch-elp
   :label "Arch ELPA Packages"
   :async-p t
-  :yield-delay arch-elpa-yield-delay
+  :yield-delay arch-elp-yield-delay
   :concurrency 1
   :resolve-target #'identity
-  :format-target #'arch-elpa--plan-format-target
-  :visit-target #'arch-elpa--plan-visit-target
-  :format-summary #'arch-elpa--plan-format-summary
-  :cancel-step #'arch-elpa--plan-cancel-step
-  :recover-step #'arch-elpa--plan-recover-step)
+  :format-target #'arch-elp--plan-format-target
+  :visit-target #'arch-elp--plan-visit-target
+  :format-summary #'arch-elp--plan-format-summary
+  :cancel-step #'arch-elp--plan-cancel-step
+  :recover-step #'arch-elp--plan-recover-step)
 
-(hitl-plan-register-op 'arch-elpa 'refresh-archives
+(hitl-plan-register-op 'arch-elp 'refresh-archives
   :key ?g
   :label "refresh package archives"
   :describe (lambda () "refresh-archives")
-  :apply #'arch-elpa--plan-op-refresh)
+  :apply #'arch-elp--plan-op-refresh)
 
-(hitl-plan-register-op 'arch-elpa 'install
+(hitl-plan-register-op 'arch-elp 'install
   :key ?i
   :label "install ELPA package"
   :describe (lambda () "install")
-  :apply (lambda () (arch-elpa--plan-op-package 'install)))
+  :apply (lambda () (arch-elp--plan-op-package 'install)))
 
-(hitl-plan-register-op 'arch-elpa 'upgrade
+(hitl-plan-register-op 'arch-elp 'upgrade
   :key ?u
   :label "upgrade ELPA package"
   :describe (lambda () "upgrade")
-  :apply (lambda () (arch-elpa--plan-op-package 'upgrade)))
+  :apply (lambda () (arch-elp--plan-op-package 'upgrade)))
 
-(hitl-plan-register-op 'arch-elpa 'reinstall
+(hitl-plan-register-op 'arch-elp 'reinstall
   :key ?R
   :label "reinstall ELPA package"
   :describe (lambda () "reinstall")
-  :apply (lambda () (arch-elpa--plan-op-package 'reinstall)))
+  :apply (lambda () (arch-elp--plan-op-package 'reinstall)))
 
-(hitl-plan-register-op 'arch-elpa 'remove
+(hitl-plan-register-op 'arch-elp 'remove
   :key ?r
   :label "remove ELPA package"
   :describe (lambda () "remove")
-  :apply (lambda () (arch-elpa--plan-op-package 'remove)))
+  :apply (lambda () (arch-elp--plan-op-package 'remove)))
 
-(hitl-plan-register-op 'arch-elpa 'repo-install
+(hitl-plan-register-op 'arch-elp 'repo-install
   :key ?l
   :label "build and install local ELPAish recipe"
   :describe (lambda () "repo-install")
-  :apply #'arch-elpa--plan-op-repo-install)
+  :apply #'arch-elp--plan-op-repo-install)
 
-(hitl-plan-register-op 'arch-elpa 'quickstart-refresh
+(hitl-plan-register-op 'arch-elp 'quickstart-refresh
   :key ?q
   :label "refresh quickstart and clean stale packages"
   :order-last t
   :describe (lambda () "quickstart-refresh")
-  :apply #'arch-elpa--plan-op-quickstart)
+  :apply #'arch-elp--plan-op-quickstart)
 
-(cl-defun arch-elpa--upgrade-run (pkgs refresh sync delay callback &optional action
+(cl-defun arch-elp--upgrade-run (pkgs refresh sync delay callback &optional action
                                        &key stream confirm paused cleanup workers force)
   "Run interactive upgrade/install of PKGS in a `hitl-plan-mode' buffer.
 REFRESH controls archive refresh, SYNC runs synchronously, DELAY sets
@@ -2200,10 +2200,10 @@ step yield delay, CALLBACK receives result plists, and ACTION is
 CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
   (ignore cleanup)
   (let* ((act (or action 'upgrade))
-         (cur-delay (or delay arch-elpa-yield-delay))
-         (cur-confirm (if confirm t arch-elpa-confirm-intermediate))
+         (cur-delay (or delay arch-elp-yield-delay))
+         (cur-confirm (if confirm t arch-elp-confirm-intermediate))
          (cur-workers (if (eq act 'repo-install)
-                          (arch-elpa--resolve-local-workers workers)
+                          (arch-elp--resolve-local-workers workers)
                         1))
          (refresh-targets
           (when (and refresh (boundp 'package-archives) package-archives)
@@ -2213,18 +2213,18 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
                          (list :kind 'refresh
                                :archive name
                                :url url
-                               :from-mtime (arch-elpa--archive-mtime name)
+                               :from-mtime (arch-elp--archive-mtime name)
                                :refresh t)))
                      package-archives)))
          (pkg-targets
           (seq-map (lambda (pkg)
                      (list :pkg pkg
-                           :from (arch-elpa--installed-version pkg)
-                           :to (arch-elpa--archive-version pkg)
+                           :from (arch-elp--installed-version pkg)
+                           :to (arch-elp--archive-version pkg)
                            :force (and force t)))
                    pkgs))
          (plan (hitl-plan-create
-                :domain 'arch-elpa
+                :domain 'arch-elp
                 :description (format "ELPA %s (%d packages)" act (length pkgs))
                 :targets (or refresh-targets pkg-targets)
                 :ops (list (if refresh-targets 'refresh-archives act))
@@ -2253,26 +2253,26 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
          (buf nil)
          (cancel-fn (lambda (&optional _)
                       (hitl-plan-async-cancel plan)
-                      (when (eq arch-elpa--active-plan plan)
-                        (setq arch-elpa--active-plan nil
-                              arch-elpa--active-cancel-handle nil)))))
-    (setf (map-elt arch-elpa--plan-sessions (hitl-plan-id plan)) session)
+                      (when (eq arch-elp--active-plan plan)
+                        (setq arch-elp--active-plan nil
+                              arch-elp--active-cancel-handle nil)))))
+    (setf (map-elt arch-elp--plan-sessions (hitl-plan-id plan)) session)
     (when refresh-targets
       (hitl-plan-add-op plan act pkg-targets))
     (hitl-plan-add-op plan 'quickstart-refresh (list (list :kind 'quickstart)))
     (setq buf (hitl-plan-review plan nil))
-    (arch-elpa--display-progress-buffer buf)
-    (setq arch-elpa--active-plan plan
-          arch-elpa--active-cancel-handle cancel-fn)
+    (arch-elp--display-progress-buffer buf)
+    (setq arch-elp--active-plan plan
+          arch-elp--active-cancel-handle cancel-fn)
     (cond
      (sync
       (unwind-protect
           (progn
             (hitl-plan-execute plan)
             (hitl-plan-ui-refresh-plan plan))
-        (when (eq arch-elpa--active-plan plan)
-          (setq arch-elpa--active-plan nil
-                arch-elpa--active-cancel-handle nil)))
+        (when (eq arch-elp--active-plan plan)
+          (setq arch-elp--active-plan nil
+                arch-elp--active-cancel-handle nil)))
       (nreverse (copy-sequence (plist-get session :results))))
      (paused
       (setf (hitl-plan-status plan) 'paused)
@@ -2286,14 +2286,14 @@ CONFIRM, PAUSED, CLEANUP, WORKERS, and FORCE configure execution options."
        :concurrency cur-workers
        :confirm-step cur-confirm
        :on-finish (lambda (p)
-                    (when (eq arch-elpa--active-plan p)
-                      (setq arch-elpa--active-plan nil
-                            arch-elpa--active-cancel-handle nil))))
+                    (when (eq arch-elp--active-plan p)
+                      (setq arch-elp--active-plan nil
+                            arch-elp--active-cancel-handle nil))))
       cancel-fn))))
 
 ;;; Public Entrypoints
 
-(defun arch-elpa--parse-package-args (args &optional default-refresh)
+(defun arch-elp--parse-package-args (args &optional default-refresh)
   "Parse positional package symbols and keyword options from ARGS.
 DEFAULT-REFRESH initializes the `:refresh' option when omitted."
   (let ((pkgs nil)
@@ -2349,14 +2349,14 @@ DEFAULT-REFRESH initializes the `:refresh' option when omitted."
           :paused paused)))
 
 ;;;###autoload
-(defun arch-elpa-install-packages (&rest args)
+(defun arch-elp-install-packages (&rest args)
   "Ensure configured or specified ELPA packages in ARGS are installed.
-Falls back to `arch-elpa-packages-list', or `elpaish-bootstrap-packages'
-when `arch-elpa-packages-list' is nil.  With `:async t', runs quietly in
+Falls back to `arch-elp-packages-list', or `elpaish-bootstrap-packages'
+when `arch-elp-packages-list' is nil.  With `:async t', runs quietly in
 the background without displaying `*Arch ELPA Progress*'."
   (interactive)
   (let* ((interactive-p (called-interactively-p 'any))
-         (opts (arch-elpa--parse-package-args (if interactive-p nil args)))
+         (opts (arch-elp--parse-package-args (if interactive-p nil args)))
          (pkgs (plist-get opts :pkgs))
          (force-refresh (plist-get opts :refresh))
          (action (or (plist-get opts :action) 'install))
@@ -2367,28 +2367,28 @@ the background without displaying `*Arch ELPA Progress*'."
          (pool-size (plist-get opts :pool-size))
          (callback (plist-get opts :callback)))
     (if (eq action 'upgrade)
-        (apply #'arch-elpa-upgrade-packages
+        (apply #'arch-elp-upgrade-packages
                (append pkgs
                        (list :refresh force-refresh :sync sync
                              :async (if (eq async :unset) t async)
                              :concurrency concurrency :delay delay
                              :pool-size pool-size :callback callback)))
       (when pkgs
-        (apply #'arch-elpa-register-packages pkgs))
+        (apply #'arch-elp-register-packages pkgs))
       (let* ((catalog (or pkgs
-                          arch-elpa-packages-list
+                          arch-elp-packages-list
                           (bound-and-true-p elpaish-bootstrap-packages)))
              (missing (seq-remove #'package-installed-p catalog))
              (is-async (and (eq async t) (not sync))))
         (cond
          ((and (null missing) (not force-refresh))
           (when interactive-p
-            (message "[arch-elpa] All %d package(s) are already installed."
+            (message "[arch-elp] All %d package(s) are already installed."
                      (length catalog)))
           (when callback (funcall callback nil))
           nil)
          (is-async
-          (arch-elpa--do-packages-async
+          (arch-elp--do-packages-async
            (if force-refresh catalog missing)
            :action 'install
            :refresh force-refresh
@@ -2398,26 +2398,26 @@ the background without displaying `*Arch ELPA Progress*'."
            :callback callback))
          ((and interactive-p (not noninteractive))
           (let ((to-install (if force-refresh catalog missing)))
-            (arch-elpa--upgrade-run to-install force-refresh sync delay callback 'install)))
+            (arch-elp--upgrade-run to-install force-refresh sync delay callback 'install)))
          (t
-          (arch-elpa--ensure-archives-initialized (or force-refresh missing))
+          (arch-elp--ensure-archives-initialized (or force-refresh missing))
           (let* ((to-install (if force-refresh catalog missing))
                  (results nil)
                  (total (length to-install))
                  (idx 0))
             (dolist (pkg to-install)
               (cl-incf idx)
-              (let ((res (arch-elpa--process-package pkg 'install nil)))
+              (let ((res (arch-elp--process-package pkg 'install nil)))
                 (push res results)
-                (arch-elpa--log-item-result idx total pkg res)))
+                (arch-elp--log-item-result idx total pkg res)))
             (let ((final-res (nreverse results)))
-              (arch-elpa--report-summary final-res 'install)
-              (run-hook-with-args 'arch-elpa-bootstrap-finished-functions final-res 'install)
+              (arch-elp--report-summary final-res 'install)
+              (run-hook-with-args 'arch-elp-bootstrap-finished-functions final-res 'install)
               (when callback (funcall callback final-res))
               final-res))))))))
 
 ;;;###autoload
-(defun arch-elpa-upgrade-packages (&rest args)
+(defun arch-elp-upgrade-packages (&rest args)
   "Upgrade on-demand ELPA packages to their latest archive versions.
 ARGS accepts package symbols, lists, and keyword options (`:group',
 `:sync', `:async', `:refresh', `:force', `:reinstall', `:delay',
@@ -2425,89 +2425,89 @@ ARGS accepts package symbols, lists, and keyword options (`:group',
   (interactive "P")
   (let* ((interactive-p (called-interactively-p 'any))
          (prefix-arg-val (when interactive-p (car args)))
-         (opts (arch-elpa--parse-package-args (if interactive-p nil args) t))
+         (opts (arch-elp--parse-package-args (if interactive-p nil args) t))
          (pkgs (plist-get opts :pkgs))
          (group (plist-get opts :group))
          (refresh (plist-get opts :refresh))
          (force (or (equal prefix-arg-val '(16))
                     (plist-get opts :force)
-                    arch-elpa-reinstall-mode))
+                    arch-elp-reinstall-mode))
          (sync (or (and prefix-arg-val (not (equal prefix-arg-val '(16))))
                    (plist-get opts :sync)))
          (async (let ((a (plist-get opts :async)))
                   (if (eq a :unset) :default a)))
          (delay (plist-get opts :delay))
          (confirm (let ((c (plist-get opts :confirm)))
-                    (if (eq c :unset) arch-elpa-confirm-intermediate c)))
+                    (if (eq c :unset) arch-elp-confirm-intermediate c)))
          (paused (plist-get opts :paused))
          (callback (plist-get opts :callback)))
     (when group
-      (let ((group-pkgs (arch-elpa-get-group-packages group)))
+      (let ((group-pkgs (arch-elp-get-group-packages group)))
         (unless group-pkgs
           (user-error "Group `%s' not found or has no registered packages" group))
         (setq pkgs (delete-dups (append pkgs group-pkgs)))))
-    (when arch-elpa--active-cancel-handle
+    (when arch-elp--active-cancel-handle
       (user-error "An Arch ELPA package operation is already running"))
     (when pkgs
-      (apply #'arch-elpa-register-upgrade-packages pkgs))
-    (let* ((raw-targets (or pkgs (arch-elpa--get-upgrade-packages)))
-           (target-pkgs (seq-filter (lambda (p) (memq p arch-elpa-packages-list))
+      (apply #'arch-elp-register-upgrade-packages pkgs))
+    (let* ((raw-targets (or pkgs (arch-elp--get-upgrade-packages)))
+           (target-pkgs (seq-filter (lambda (p) (memq p arch-elp-packages-list))
                                     raw-targets))
            (is-sync (or sync (eq async nil))))
       (if (null target-pkgs)
           (progn
-            (message "[arch-elpa] No packages configured in `arch-elpa-upgrade-packages-list' to upgrade.")
+            (message "[arch-elp] No packages configured in `arch-elp-upgrade-packages-list' to upgrade.")
             (when callback (funcall callback nil))
             nil)
-        (arch-elpa--upgrade-run
+        (arch-elp--upgrade-run
          target-pkgs refresh is-sync delay callback
          (if force 'reinstall 'upgrade)
          :confirm confirm :paused paused :cleanup t)))))
 
 ;;;###autoload
-(defun arch-elpa-reinstall-packages (&rest args)
-  "Reinstall packages in ARGS (or `arch-elpa-upgrade-packages-list')."
+(defun arch-elp-reinstall-packages (&rest args)
+  "Reinstall packages in ARGS (or `arch-elp-upgrade-packages-list')."
   (interactive "P")
   (if (called-interactively-p 'any)
-      (arch-elpa-upgrade-packages :force t :sync (not (null (car args))))
-    (apply #'arch-elpa-upgrade-packages (append args '(:force t)))))
+      (arch-elp-upgrade-packages :force t :sync (not (null (car args))))
+    (apply #'arch-elp-upgrade-packages (append args '(:force t)))))
 
 ;;;###autoload
-(defun arch-elpa-upgrade-group (group &optional sync)
+(defun arch-elp-upgrade-group (group &optional sync)
   "Upgrade all packages belonging to GROUP.
-Interactively, prompt for GROUP among `arch-elpa-package-groups'.
+Interactively, prompt for GROUP among `arch-elp-package-groups'.
 With prefix argument SYNC, run synchronously."
   (interactive
-   (let* ((groups (or arch-elpa-package-groups
+   (let* ((groups (or arch-elp-package-groups
                       (user-error "No package groups registered")))
           (table (mapcar (lambda (entry)
                            (let* ((g (car entry))
-                                  (pol (arch-elpa--group-policy entry))
-                                  (pkgs (arch-elpa--group-packages-list entry)))
+                                  (pol (arch-elp--group-policy entry))
+                                  (pkgs (arch-elp--group-packages-list entry)))
                              (cons (symbol-name g)
                                    (format "%d packages [%s]" (length pkgs) pol))))
                          groups))
           (choice (annotated-completing-read
                    table :prompt "Upgrade package group: " :require-match t)))
      (list (intern choice) current-prefix-arg)))
-  (let ((pkgs (arch-elpa-get-group-packages group)))
+  (let ((pkgs (arch-elp-get-group-packages group)))
     (unless pkgs
       (user-error "Group `%s' has no registered packages" group))
-    (arch-elpa-upgrade-packages pkgs :sync (not (null sync)))))
+    (arch-elp-upgrade-packages pkgs :sync (not (null sync)))))
 
 ;;;###autoload
-(cl-defun arch-elpa-install-local-packages (&optional scope &key stream sync async delay confirm cleanup callback workers force)
+(cl-defun arch-elp-install-local-packages (&optional scope &key stream sync async delay confirm cleanup callback workers force)
   "Build and install packages from local ELPAish recipes into Emacs.
 SCOPE may be `installed' (default), `upgrade', `all', a list of package
 symbols/strings, or a single symbol/string.  STREAM, SYNC, ASYNC, DELAY,
 CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
   (interactive
    (progn
-     (arch-elpa--ensure-recipes-loaded)
-     (let* ((installed-pkgs (seq-filter #'arch-elpa--resolve-recipe arch-elpa-packages-list))
-            (upgrade-pkgs (seq-filter #'arch-elpa--resolve-recipe
-                                      (or (arch-elpa--get-upgrade-packages)
-                                          arch-elpa-upgrade-packages-list)))
+     (arch-elp--ensure-recipes-loaded)
+     (let* ((installed-pkgs (seq-filter #'arch-elp--resolve-recipe arch-elp-packages-list))
+            (upgrade-pkgs (seq-filter #'arch-elp--resolve-recipe
+                                      (or (arch-elp--get-upgrade-packages)
+                                          arch-elp-upgrade-packages-list)))
             (all-count (if (and (boundp 'elpaish-registry) (hash-table-p elpaish-registry))
                            (hash-table-count elpaish-registry)
                          0))
@@ -2525,7 +2525,7 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
              :sync (and current-prefix-arg (not (equal current-prefix-arg '(16))))
              :async (or (null current-prefix-arg) (equal current-prefix-arg '(16)))
              :force (equal current-prefix-arg '(16))))))
-  (arch-elpa--ensure-recipes-loaded)
+  (arch-elp--ensure-recipes-loaded)
   (let* ((scope-sym (cond
                      ((null scope) 'installed)
                      ((stringp scope) (intern (downcase (string-trim scope))))
@@ -2538,25 +2538,25 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
            ((eq scope-sym 'all)
             (seq-map #'intern (map-keys elpaish-registry)))
            ((eq scope-sym 'upgrade)
-            (seq-filter #'arch-elpa--resolve-recipe
-                        (or (arch-elpa--get-upgrade-packages)
-                            arch-elpa-upgrade-packages-list)))
+            (seq-filter #'arch-elp--resolve-recipe
+                        (or (arch-elp--get-upgrade-packages)
+                            arch-elp-upgrade-packages-list)))
            ((eq scope-sym 'installed)
-            (seq-filter #'arch-elpa--resolve-recipe arch-elpa-packages-list))
+            (seq-filter #'arch-elp--resolve-recipe arch-elp-packages-list))
            ((symbolp scope-sym) (list scope-sym))
-           (t (seq-filter #'arch-elpa--resolve-recipe arch-elpa-packages-list))))
+           (t (seq-filter #'arch-elp--resolve-recipe arch-elp-packages-list))))
          (target-pkgs (seq-map (lambda (p) (if (symbolp p) p (intern (format "%s" p))))
                                raw-targets))
          (effective-stream (or stream 'snapshot))
          (is-sync (cond (sync t) (async nil) (t (and noninteractive t)))))
     (if (null target-pkgs)
         (progn
-          (display-warning 'arch-elpa-bootstrap
+          (display-warning 'arch-elp-bootstrap
                            (format "No repository package recipes found matching scope '%s'."
                                    scope-sym))
           (when callback (funcall callback nil))
           nil)
-      (when (and (not is-sync) arch-elpa--active-cancel-handle)
+      (when (and (not is-sync) arch-elp--active-cancel-handle)
         (user-error "An Arch ELPA package operation is already running"))
       (let* ((extract-descs
               (lambda (res-list)
@@ -2566,7 +2566,7 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
                 (lambda (res-list)
                   (funcall callback (funcall extract-descs res-list)))))
              (run-res
-              (arch-elpa--upgrade-run
+              (arch-elp--upgrade-run
                target-pkgs nil is-sync delay wrapped-cb 'repo-install
                :stream effective-stream :confirm confirm
                :cleanup cleanup :workers workers :force force)))
@@ -2575,13 +2575,13 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
           run-res)))))
 
 ;;;###autoload
-(cl-defun arch-elpa-install-local-package (&optional package &key stream sync async delay confirm cleanup callback workers force)
+(cl-defun arch-elp-install-local-package (&optional package &key stream sync async delay confirm cleanup callback workers force)
   "Build and install a PACKAGE (or list) from local ELPAish recipes.
 STREAM, SYNC, ASYNC, DELAY, CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE
 control execution."
   (interactive
    (progn
-     (arch-elpa--ensure-recipes-loaded)
+     (arch-elp--ensure-recipes-loaded)
      (let* ((names (sort (map-keys elpaish-registry) #'string<))
             (table (seq-map (lambda (n)
                               (let* ((r (map-elt elpaish-registry n))
@@ -2610,7 +2610,7 @@ control execution."
          (wrapped-cb (when callback
                        (lambda (descs)
                          (funcall callback (if is-list descs (car descs))))))
-         (res (arch-elpa-install-local-packages
+         (res (arch-elp-install-local-packages
                targets :stream stream :sync is-sync :async (not is-sync)
                :delay delay :confirm confirm :cleanup cleanup
                :workers workers :force force :callback wrapped-cb)))
@@ -2621,11 +2621,11 @@ control execution."
       res)))
 
 ;;;###autoload
-(defun arch-elpa-install-local (&optional repository &rest options)
+(defun arch-elp-install-local (&optional repository &rest options)
   "Build REPOSITORY and install its package in the current Emacs session.
 REPOSITORY may be a local directory, Git URL, `elpaish-recipe', or a scope
 symbol (`installed', `upgrade', `all').  OPTIONS are passed to
-`elpaish-build-source-artifact' or `arch-elpa-install-local-packages'."
+`elpaish-build-source-artifact' or `arch-elp-install-local-packages'."
   (interactive
    (list (let ((input (read-string
                        "Repository directory, Git URL, or scope (installed/upgrade/all, default installed): ")))
@@ -2639,11 +2639,11 @@ symbol (`installed', `upgrade', `all').  OPTIONS are passed to
                    ((or :upgrade 'upgrade) 'upgrade)
                    ((or :all 'all) 'all)
                    (_ 'installed))))
-      (apply #'arch-elpa-install-local-packages scope options)))
+      (apply #'arch-elp-install-local-packages scope options)))
    (t
     (unless (fboundp 'elpaish-build-source-artifact)
       (user-error "Local source builds require `elpaish'; load `elpaish-recipes' first"))
-    (let ((temp-dir (make-temp-file "arch-elpa-local-" t)))
+    (let ((temp-dir (make-temp-file "arch-elp-local-" t)))
       (unwind-protect
           (let* ((built (elpaish-build-source-artifact
                          repository :output-dir temp-dir :stream 'snapshot :options options))
@@ -2652,26 +2652,26 @@ symbol (`installed', `upgrade', `all').  OPTIONS are passed to
                  (clean-hash (plist-get built :clean-hash))
                  (name (plist-get built :name)))
             (plist-get
-             (arch-elpa--install-built-artifact
+             (arch-elp--install-built-artifact
               (intern name) artifact recipe nil clean-hash 'snapshot nil)
              :desc))
         (when (file-directory-p temp-dir)
           (delete-directory temp-dir t)))))))
 
 ;;;###autoload
-(defun arch-elpa-upgrade-local (&optional scope &rest options)
+(defun arch-elp-upgrade-local (&optional scope &rest options)
   "Build and upgrade local ELPAish repository packages for SCOPE.
 SCOPE defaults to `upgrade'; OPTIONS are passed to
-`arch-elpa-install-local-packages'.  Interactively, prompt with
+`arch-elp-install-local-packages'.  Interactively, prompt with
 `annotated-completing-read' for the scope and execution mode."
   (interactive
    (progn
-     (arch-elpa--ensure-recipes-loaded)
-     (let* ((upgrade-pkgs (seq-filter #'arch-elpa--resolve-recipe
-                                      (or (arch-elpa--get-upgrade-packages)
-                                          arch-elpa-upgrade-packages-list)))
-            (installed-pkgs (seq-filter #'arch-elpa--resolve-recipe
-                                        arch-elpa-packages-list))
+     (arch-elp--ensure-recipes-loaded)
+     (let* ((upgrade-pkgs (seq-filter #'arch-elp--resolve-recipe
+                                      (or (arch-elp--get-upgrade-packages)
+                                          arch-elp-upgrade-packages-list)))
+            (installed-pkgs (seq-filter #'arch-elp--resolve-recipe
+                                        arch-elp-packages-list))
             (table `(("upgrade"        . ,(format "Upgrade local packages asynchronously (%d)"
                                                   (length upgrade-pkgs)))
                      ("upgrade-sync"   . ,(format "Upgrade local packages synchronously (%d)"
@@ -2693,24 +2693,24 @@ SCOPE defaults to `upgrade'; OPTIONS are passed to
          ("installed"      '(installed :async t))
          ("installed-sync" '(installed :sync t))
          (_                '(upgrade :async t))))))
-  (apply #'arch-elpa-install-local-packages (or scope 'upgrade) options))
+  (apply #'arch-elp-install-local-packages (or scope 'upgrade) options))
 
 ;;;###autoload
-(defun arch-elpa-rebuild-local-package (pkg &optional stream)
+(defun arch-elp-rebuild-local-package (pkg &optional stream)
   "Rebuild PKG from its local clean Git checkout and reinstall it.
 STREAM defaults to `snapshot' (or `elpaish-release-mode')."
   (interactive
    (progn
-     (arch-elpa--ensure-recipes-loaded)
+     (arch-elp--ensure-recipes-loaded)
      (let* ((pkgs (delete-dups
                    (append (map-keys elpaish-registry)
-                           (mapcar #'symbol-name arch-elpa-packages-list))))
+                           (mapcar #'symbol-name arch-elp-packages-list))))
             (choice (annotated-completing-read pkgs :prompt "Rebuild local package: ")))
        (list (intern choice)))))
-  (arch-elpa--ensure-recipes-loaded)
+  (arch-elp--ensure-recipes-loaded)
   (let* ((pkg-sym (if (stringp pkg) (intern pkg) pkg))
          (pkg-name (symbol-name pkg-sym))
-         (recipe (or (arch-elpa--resolve-recipe pkg-sym)
+         (recipe (or (arch-elp--resolve-recipe pkg-sym)
                      (user-error "No ELPAish recipe found for %s" pkg-name)))
          (repo-dir (and (fboundp 'elpaish--resolve-repo-path)
                         (elpaish--resolve-repo-path recipe)))
@@ -2738,24 +2738,24 @@ STREAM defaults to `snapshot' (or `elpaish-release-mode')."
       (when (and unpushed (not (seq-empty-p unpushed)))
         (user-error "Cannot rebuild %s: local repository in %s has unpushed commits"
                     pkg-name repo-dir)))
-    (arch-elpa-delete-package-artifacts pkg-name)
-    (let* ((clean-hash (arch-elpa--repo-clean-hash recipe))
+    (arch-elp-delete-package-artifacts pkg-name)
+    (let* ((clean-hash (arch-elp--repo-clean-hash recipe))
            (dest-file (elpaish-build-package recipe effective-stream)))
       (unless (and dest-file (file-exists-p dest-file))
         (error "Failed to build package artifact for %s" pkg-name))
-      (arch-elpa--install-built-artifact
+      (arch-elp--install-built-artifact
        pkg-sym dest-file recipe nil clean-hash effective-stream nil)
-      (arch-elpa-schedule-quickstart-refresh)
-      (message "[arch-elpa] Successfully rebuilt and reinstalled %s from %s"
+      (arch-elp-schedule-quickstart-refresh)
+      (message "[arch-elp] Successfully rebuilt and reinstalled %s from %s"
                pkg-name repo-dir)
       dest-file)))
 
 ;;; Programmatic Ops Entrypoint
 
-(defun arch-elpa--ops-upgrade-one (pkg reinstall)
+(defun arch-elp--ops-upgrade-one (pkg reinstall)
   "Upgrade or reinstall PKG and return a structured ops plist.
 When REINSTALL is non-nil, force reinstallation of PKG."
-  (let ((old (arch-elpa--installed-version pkg)))
+  (let ((old (arch-elp--installed-version pkg)))
     (condition-case err
         (if reinstall
             (progn
@@ -2765,9 +2765,9 @@ When REINSTALL is non-nil, force reinstallation of PKG."
               (list :package (symbol-name pkg)
                     :status "reinstalled"
                     :from (unless (string= old "not installed") old)
-                    :to (let ((v (arch-elpa--installed-version pkg)))
+                    :to (let ((v (arch-elp--installed-version pkg)))
                           (unless (string= v "not installed") v))))
-          (let ((res (arch-elpa--process-package pkg 'upgrade nil)))
+          (let ((res (arch-elp--process-package pkg 'upgrade nil)))
             (list :package (symbol-name pkg)
                   :status (pcase (plist-get res :status)
                             (:upgraded "upgraded")
@@ -2782,10 +2782,10 @@ When REINSTALL is non-nil, force reinstallation of PKG."
                    :error (error-message-string err))))))
 
 ;;;###autoload
-(cl-defun arch-elpa-ops-upgrade (&key packages all refresh reinstall async pool-size)
+(cl-defun arch-elp-ops-upgrade (&key packages all refresh reinstall async pool-size)
   "Upgrade installed PACKAGES, or all upgradable packages when ALL is non-nil.
 REFRESH refreshes archives at most once.  REINSTALL forces reinstallation.
-ASYNC runs in the background via `arch-elpa--do-packages-async' with
+ASYNC runs in the background via `arch-elp--do-packages-async' with
 POOL-SIZE workers and returns immediately without calling synchronous
 `package-refresh-contents'.  Returns a structured plist."
   (let* ((start (float-time))
@@ -2796,7 +2796,7 @@ POOL-SIZE workers and returns immediately without calling synchronous
             (if (and names (not all))
                 names
               (seq-remove (lambda (pkg)
-                            (arch-elpa--package-up-to-date-p pkg 'upgrade))
+                            (arch-elp--package-up-to-date-p pkg 'upgrade))
                           (mapcar #'car package-alist))))))
     (unless (bound-and-true-p package--initialized)
       (package-initialize))
@@ -2804,14 +2804,14 @@ POOL-SIZE workers and returns immediately without calling synchronous
         (let* ((need-refresh (or refresh (null package-archive-contents)))
                (dispatch
                 (lambda (targets)
-                  (arch-elpa--do-packages-async
+                  (arch-elp--do-packages-async
                    targets :action 'upgrade :refresh nil :pool-size (or pool-size 4)))))
           (if need-refresh
               (progn
-                (arch-elpa-refresh-archives-async
+                (arch-elp-refresh-archives-async
                  (lambda (err)
                    (if err
-                       (message "[arch-elpa] Async upgrade aborted: %s" err)
+                       (message "[arch-elp] Async upgrade aborted: %s" err)
                      (funcall dispatch (funcall select-targets)))))
                 (list :status "started"
                       :refreshing t
@@ -2826,22 +2826,22 @@ POOL-SIZE workers and returns immediately without calling synchronous
       (let ((targets (funcall select-targets))
             upgraded failed (current 0))
         (dolist (pkg targets)
-          (let ((res (arch-elpa--ops-upgrade-one pkg reinstall)))
+          (let ((res (arch-elp--ops-upgrade-one pkg reinstall)))
             (pcase (plist-get res :status)
               ((or "upgraded" "installed" "reinstalled") (push res upgraded))
               ("up-to-date" (cl-incf current))
               (_ (push res failed)))))
         (when upgraded
-          (arch-elpa-schedule-quickstart-refresh))
+          (arch-elp-schedule-quickstart-refresh))
         (list :status (if failed "partial_error" "ok")
               :upgraded (vconcat (nreverse upgraded))
               :up_to_date current
               :failed (vconcat (nreverse failed))
               :elapsed_ms (round (* 1000 (- (float-time) start))))))))
 
-(provide 'arch-elpa-bootstrap)
+(provide 'arch-elp-bootstrap)
 
 ;; Local Variables:
 ;; package-lint-main-file: "arch.el"
 ;; End:
-;;; arch-elpa-bootstrap.el ends here
+;;; arch-elp-bootstrap.el ends here

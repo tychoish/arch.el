@@ -254,13 +254,13 @@
       (should (equal captured '(("one") upgrade))))))
 
 (ert-deftest arch-upgrade-menu-keys-are-distinct ()
-  (require 'arch-elpa)
+  (require 'arch-elp)
   (seq-do (lambda (prefix)
             (let ((keys (transient-test/collect-keys prefix)))
               (should-not (transient-test/duplicate-keys keys))
               (should-not (transient-test/key-prefix-conflicts keys))))
           '(arch-dispatch arch-list-menu arch-info-menu
-            arch-elpa-list-menu arch-elpa-info-menu)))
+            arch-elp-list-menu arch-elp-info-menu)))
 
 (provide 'test-arch-upgrade)
 ;;; test-arch-upgrade.el ends here

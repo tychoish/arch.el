@@ -76,7 +76,7 @@
                              :provider 'systemd-system
                              :package "openssl"
                              :reason "updated openssl"))))
-              ((symbol-function 'arch-elpa-upgrade-packages)
+              ((symbol-function 'arch-elp-upgrade-packages)
                (lambda (&rest args)
                  (let ((cb (plist-get args :callback)))
                    (push :elpa upgraded-elpa)
@@ -123,7 +123,7 @@
                              :unit "sshd.service"
                              :name "sshd.service"
                              :provider 'systemd-system))))
-              ((symbol-function 'arch-elpa-upgrade-packages)
+              ((symbol-function 'arch-elp-upgrade-packages)
                (lambda (&rest args)
                  (setq elpa-ran t)
                  (when-let* ((cb (plist-get args :callback)))
@@ -160,7 +160,7 @@
                                   (funcall cb nil))))))
               ((symbol-function 'arch-daemons-detect-restarts)
                (lambda (_) (setq daemon-checked t) nil))
-              ((symbol-function 'arch-elpa-upgrade-packages)
+              ((symbol-function 'arch-elp-upgrade-packages)
                (lambda (&rest _) (setq elpa-ran t) nil)))
       (let ((plan (arch-maintain-system :host nil :backend "pacman" :execute t)))
         (should (test-arch-maintain--wait-until

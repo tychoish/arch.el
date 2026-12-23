@@ -7,7 +7,7 @@
 
 (require 'ert)
 (require 'arch)
-(require 'arch-elpa)
+(require 'arch-elp)
 
 (ert-deftest arch-views-compose-and-clone-with-host ()
   (let ((arch-list-populate-cache nil)
@@ -42,17 +42,17 @@
             (should-not (map-elt arch--marked "one")))
         (when (buffer-live-p clone) (kill-buffer clone))))))
 
-(ert-deftest arch-elpa-views-compose-and-preserve-base ()
+(ert-deftest arch-elp-views-compose-and-preserve-base ()
   (let ((dashux-saved-views nil)
         clone)
     (with-temp-buffer
-      (arch-elpa-list-mode)
-      (setq arch-elpa--view-cached t)
-      (setq arch-elpa--all-entries
-            (seq-map #'arch-elpa--build-entry
-                     (list (arch-elpa-pkg--make :name 'one :archive "elpaish" :version "1"
+      (arch-elp-list-mode)
+      (setq arch-elp--view-cached t)
+      (setq arch-elp--all-entries
+            (seq-map #'arch-elp--build-entry
+                     (list (arch-elp-pkg--make :name 'one :archive "elpaish" :version "1"
                                                :summary "one" :installed-p t :upgradeable-p t)
-                           (arch-elpa-pkg--make :name 'two :archive "gnu" :version "1"
+                           (arch-elp-pkg--make :name 'two :archive "gnu" :version "1"
                                                :summary "two" :installed-p t))))
       (dashux-add-clause '(archive + "elpaish"))
       (dashux-add-clause '(status + upgradeable))
@@ -68,8 +68,8 @@
               (should (= 2 (length tabulated-list-entries)))
               (dashux-reset-to-base)
               (should (= 1 (length tabulated-list-entries)))
-              (setf (map-elt arch-elpa--marked 'one) t))
-            (should-not (map-elt arch-elpa--marked 'one)))
+              (setf (map-elt arch-elp--marked 'one) t))
+            (should-not (map-elt arch-elp--marked 'one)))
         (when (buffer-live-p clone) (kill-buffer clone))))))
 
 (provide 'test-arch-views)

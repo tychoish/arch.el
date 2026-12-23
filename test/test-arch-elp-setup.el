@@ -1,4 +1,4 @@
-;;; test-arch-elpa-setup.el --- Tests for arch-elpa-setup -*- lexical-binding: t; -*-
+;;; test-arch-elp-setup.el --- Tests for arch-elp-setup -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 ;; Unit tests for declarative `:elpaish-setup' inspection, `dependencies.json'
@@ -11,15 +11,15 @@
 (require 'cl-lib)
 (require 'map)
 (require 'arch)
-(require 'arch-elpa-setup)
+(require 'arch-elp-setup)
 
-(defmacro arch-elpa-setup-test--with-env (&rest body)
+(defmacro arch-elp-setup-test--with-env (&rest body)
   "Execute BODY with isolated setup state, venv root, and `hitl-plan' store."
   (declare (indent 0))
-  `(let* ((tmp (make-temp-file "arch-elpa-setup-test-" t))
-          (arch-elpa-setup-state-directory (expand-file-name "state/" tmp))
-          (arch-elpa-setup-venv-root (expand-file-name "venvs/" tmp))
-          (arch-elpa-setup-trigger-policy 'review)
+  `(let* ((tmp (make-temp-file "arch-elp-setup-test-" t))
+          (arch-elp-setup-state-directory (expand-file-name "state/" tmp))
+          (arch-elp-setup-venv-root (expand-file-name "venvs/" tmp))
+          (arch-elp-setup-trigger-policy 'review)
           (hitl-plan-directory (expand-file-name "plans/" tmp))
           (hitl-plan--store (make-hash-table :test #'equal))
           (package-alist nil))
@@ -27,7 +27,7 @@
          (progn ,@body)
        (delete-directory tmp t))))
 
-(defun arch-elpa-setup-test--make-pkg (tmp name version setup manifest-json)
+(defun arch-elp-setup-test--make-pkg (tmp name version setup manifest-json)
   "Create an installed package directory and `package-desc' under TMP."
   (let ((dir (expand-file-name (format "%s-%s" name version) tmp)))
     (make-directory dir t)
@@ -40,9 +40,9 @@
      :dir dir
      :extras (list (cons :elpaish-setup setup)))))
 
-(ert-deftest arch-elpa-setup-test-parse-manifest-pacman-vs-apt ()
+(ert-deftest arch-elp-setup-test-parse-manifest-pacman-vs-apt ()
   "Verify `dependencies.json' distro mapping and PyQt6 pip filtering."
-  (arch-elpa-setup-test--with-env
+  (arch-elp-setup-test--with-env
     (let ((core-json "{\"pacman\": [\"wmctrl\", \"python-pyqt6\"],
                        \"apt\": [\"wmctrl\"],
                        \"pip\": {\"pacman\": [\"epc\"],
@@ -55,9 +55,9 @@
             (app-file (expand-file-name "app-deps.json" tmp)))
         (with-temp-file core-file (insert core-json))
         (with-temp-file app-file (insert app-json))
-        (let ((pac-core (arch-elpa-setup-parse-manifest core-file "pacman"))
-              (apt-core (arch-elpa-setup-parse-manifest core-file "apt"))
-              (pac-app (arch-elpa-setup-parse-manifest app-file "pacman")))
+        (let ((pac-core (arch-elp-setup-parse-manifest core-file "pacman"))
+              (apt-core (arch-elp-setup-parse-manifest core-file "apt"))
+              (pac-app (arch-elp-setup-parse-manifest app-file "pacman")))
           (should (equal (plist-get pac-core :os-deps) '("wmctrl" "python-pyqt6")))
           (should (equal (plist-get pac-core :pip-deps) '("epc")))
           (should (equal (plist-get apt-core :os-deps) '("wmctrl")))
@@ -66,15 +66,15 @@
           (should (plist-get pac-app :npm-install))
           (should (plist-get pac-app :vue-install)))))))
 
-(ert-deftest arch-elpa-setup-test-inspect-and-upgrade-idempotency ()
+(ert-deftest arch-elp-setup-test-inspect-and-upgrade-idempotency ()
   "Verify unchanged `dependencies.json' skips OS/venv steps across upgrades."
-  (arch-elpa-setup-test--with-env
+  (arch-elp-setup-test--with-env
     (let* ((manifest "{\"pacman\": [\"wmctrl\"], \"pip\": {\"pacman\": [\"epc\"]}}")
-           (desc-v1 (arch-elpa-setup-test--make-pkg
+           (desc-v1 (arch-elp-setup-test--make-pkg
                      tmp 'eaf "1.0"
                      '(:manifest "dependencies.json" :venv-group "eaf" :python-entry "eaf.py")
                      manifest))
-           (venv-py (arch-elpa-setup-venv-python "eaf"))
+           (venv-py (arch-elp-setup-venv-python "eaf"))
            (backend (arch-backend--make
                      :name "pacman"
                      :list-fn (lambda () (list (arch-pkg--make :name "glibc"))))))
@@ -82,7 +82,7 @@
         (insert "print('ok')\n"))
       (setq package-alist `((eaf ,desc-v1)))
       (cl-letf (((symbol-function 'arch--default-backend) (lambda () backend)))
-        (let ((info (arch-elpa-setup-inspect 'eaf 'installed)))
+        (let ((info (arch-elp-setup-inspect 'eaf 'installed)))
           (should (equal (plist-get info :missing-os) '("wmctrl")))
           (should (equal (plist-get info :ops)
                          '(arch-install-deps venv-sync verify-runtime))))
@@ -95,28 +95,28 @@
                 :name "pacman"
                 :list-fn (lambda () (list (arch-pkg--make :name "wmctrl"))))))
           (cl-letf (((symbol-function 'arch--default-backend) (lambda () installed-backend)))
-            (let ((info1 (arch-elpa-setup-inspect 'eaf 'installed)))
-              (arch-elpa-setup--record-package-stamp
+            (let ((info1 (arch-elp-setup-inspect 'eaf 'installed)))
+              (arch-elp-setup--record-package-stamp
                'eaf "eaf" (plist-get info1 :global-fp) (plist-get info1 :dir-fp)
                (package-desc-dir desc-v1)))
             ;; Upgrade to v2 with identical dependencies.json: no ops needed!
-            (let ((desc-v2 (arch-elpa-setup-test--make-pkg
+            (let ((desc-v2 (arch-elp-setup-test--make-pkg
                             tmp 'eaf "2.0"
                             '(:manifest "dependencies.json" :venv-group "eaf" :python-entry "eaf.py")
                             manifest)))
               (setq package-alist `((eaf ,desc-v2)))
-              (let ((info2 (arch-elpa-setup-inspect 'eaf 'upgraded)))
+              (let ((info2 (arch-elp-setup-inspect 'eaf 'upgraded)))
                 (should-not (plist-get info2 :ops))
                 (should (plist-get info2 :global-current))))))))))
 
-(ert-deftest arch-elpa-setup-test-plan-execution-uv-and-cleanup ()
+(ert-deftest arch-elp-setup-test-plan-execution-uv-and-cleanup ()
   "Verify `hitl-plan' stages and executes uv/npm/arch steps and cleans up."
-  (arch-elpa-setup-test--with-env
+  (arch-elp-setup-test--with-env
     (let* ((manifest "{\"pacman\": [\"aria2\"],
                        \"pip\": {\"pacman\": [\"pysocks\"]},
                        \"npm_install\": true,
                        \"vue_install\": true}")
-           (desc (arch-elpa-setup-test--make-pkg
+           (desc (arch-elp-setup-test--make-pkg
                   tmp 'eaf-camera "1.0"
                   '(:manifest "dependencies.json" :venv-group "eaf")
                   manifest))
@@ -130,45 +130,45 @@
       (cl-letf (((symbol-function 'arch--default-backend) (lambda () backend))
                 ((symbol-function 'executable-find)
                  (lambda (cmd) (when (equal cmd "uv") "/usr/bin/uv")))
-                ((symbol-function 'arch-elpa-setup--run-process)
+                ((symbol-function 'arch-elp-setup--run-process)
                  (lambda (prog dir &rest args)
                    (push (cons prog args) calls)
                    (when (equal (car args) "venv")
-                     (let ((py (arch-elpa-setup-venv-python "eaf")))
+                     (let ((py (arch-elp-setup-venv-python "eaf")))
                        (make-directory (file-name-directory py) t)
                        (with-temp-file py (insert "#!/bin/sh\n"))
                        (set-file-modes py #o755)))
                    (when (equal prog "npm")
                      (make-directory (expand-file-name "node_modules" dir) t))
                    "ok")))
-        (let ((plan (arch-elpa-setup-handle-package-event 'eaf-camera 'installed)))
+        (let ((plan (arch-elp-setup-handle-package-event 'eaf-camera 'installed)))
           (should (hitl-plan-p plan))
-          (should (eq (hitl-plan-domain plan) 'arch-elpa-setup))
+          (should (eq (hitl-plan-domain plan) 'arch-elp-setup))
           (should (eq (hitl-plan-execution plan) 'steps))
           (hitl-plan-execute plan)
           (should (equal os-installed '("aria2")))
           (let ((rev (nreverse calls)))
             (should (equal (nth 0 rev)
                            (list "uv" "venv" "--system-site-packages"
-                                 (arch-elpa-setup-venv-dir "eaf"))))
+                                 (arch-elp-setup-venv-dir "eaf"))))
             (should (equal (nth 1 rev)
                            (list "uv" "pip" "install" "--python"
-                                 (arch-elpa-setup-venv-python "eaf") "pysocks")))
+                                 (arch-elp-setup-venv-python "eaf") "pysocks")))
             (should (equal (nth 2 rev) '("npm" "install" "--force")))
             (should (equal (nth 3 rev) '("npm" "run" "build")))
             (should (equal (nth 4 rev)
-                           (list (arch-elpa-setup-venv-python "eaf")
+                           (list (arch-elp-setup-venv-python "eaf")
                                  "-c" "import epc, sexpdata"))))))
       ;; Removing last package in venv-group deletes the shared venv
       (setq package-alist nil)
-      (should (file-directory-p (arch-elpa-setup-venv-dir "eaf")))
-      (arch-elpa-setup-handle-package-event 'eaf-camera 'removed)
-      (should-not (file-directory-p (arch-elpa-setup-venv-dir "eaf"))))))
+      (should (file-directory-p (arch-elp-setup-venv-dir "eaf")))
+      (arch-elp-setup-handle-package-event 'eaf-camera 'removed)
+      (should-not (file-directory-p (arch-elp-setup-venv-dir "eaf"))))))
 
-(ert-deftest arch-elpa-setup-test-upgrade-restart-process-step ()
+(ert-deftest arch-elp-setup-test-upgrade-restart-process-step ()
   "Verify upgrading while `eaf-epc-process' is live adds `restart-process'."
-  (arch-elpa-setup-test--with-env
-    (let* ((desc (arch-elpa-setup-test--make-pkg
+  (arch-elp-setup-test--with-env
+    (let* ((desc (arch-elp-setup-test--make-pkg
                   tmp 'eaf "2.0" '(:venv-group "eaf") nil))
            (killed nil))
       (setq package-alist `((eaf ,desc)))
@@ -176,11 +176,11 @@
         (cl-letf (((symbol-function 'eaf-epc-live-p) (lambda (_) t))
                   ((symbol-function 'eaf--kill-python-process)
                    (lambda () (setq killed t))))
-          (let ((info (arch-elpa-setup-inspect 'eaf 'upgraded)))
+          (let ((info (arch-elp-setup-inspect 'eaf 'upgraded)))
             (should (memq 'restart-process (plist-get info :ops)))
-            (let ((plan (arch-elpa-setup-stage-plan info)))
+            (let ((plan (arch-elp-setup-stage-plan info)))
               (hitl-plan-execute plan)
               (should killed))))))))
 
-(provide 'test-arch-elpa-setup)
-;;; test-arch-elpa-setup.el ends here
+(provide 'test-arch-elp-setup)
+;;; test-arch-elp-setup.el ends here

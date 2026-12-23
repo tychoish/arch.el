@@ -13,12 +13,12 @@
 ;; Exposes high-level `arch.el' system package and Emacs ELPA package
 ;; operations as a composable `mcpkit' service under the `arch' namespace:
 ;;
-;; - `arch_elpa_upgrade': upgrade/reinstall ELPA packages (`elpaish_upgrade' alias).
-;; - `arch_elpa_install': install configured or named ELPA packages.
-;; - `arch_elpa_list': list/filter ELPA packages, versions, and tracking state.
-;; - `arch_elpa_package_info': inspect metadata, dependencies, and commit tracking.
-;; - `arch_elpa_clean_stale': find or remove stale duplicate package directories.
-;; - `arch_elpa_refresh_quickstart': regenerate and optimize `package-quickstart'.
+;; - `arch_elp_upgrade': upgrade/reinstall ELPA packages (`elpaish_upgrade' alias).
+;; - `arch_elp_install': install configured or named ELPA packages.
+;; - `arch_elp_list': list/filter ELPA packages, versions, and tracking state.
+;; - `arch_elp_package_info': inspect metadata, dependencies, and commit tracking.
+;; - `arch_elp_clean_stale': find or remove stale duplicate package directories.
+;; - `arch_elp_refresh_quickstart': regenerate and optimize `package-quickstart'.
 ;; - `arch_list_packages': read-only query of `arch.el' OS package backends.
 ;; - `arch_package_info': detailed info for one OS backend package.
 
@@ -31,15 +31,15 @@
 (require 'subr-x)
 (require 'mcpkit)
 (require 'arch)
-(require 'arch-elpa)
-(require 'arch-elpa-bootstrap)
+(require 'arch-elp)
+(require 'arch-elp-bootstrap)
 
 (declare-function arch-debian--register "arch-debian")
 (declare-function arch-debian--parse-installed "arch-debian" (output))
 (declare-function arch-debian--parse-control "arch-debian" (output))
 (declare-function arch-debian--parse-dist-upgrade "arch-debian" (output &optional packages held-names))
-(declare-function arch-elpa-refresh-archives-async "arch-elpa-bootstrap" (callback))
-(declare-function arch-elpa-refresh-package-quickstart-async "arch-elpa-bootstrap" (&optional force callback))
+(declare-function arch-elp-refresh-archives-async "arch-elp-bootstrap" (callback))
+(declare-function arch-elp-refresh-package-quickstart-async "arch-elp-bootstrap" (&optional force callback))
 
 (defcustom arch-mcp-port 8769
   "Default TCP port used when starting the `arch' MCP service standalone."
@@ -75,43 +75,43 @@
        ,@body)))
 
 (defun arch-mcp--elpa-pkg-plist (pkg &optional depgraph)
-  "Serialize `arch-elpa-pkg' PKG into a JSON-ready plist.
+  "Serialize `arch-elp-pkg' PKG into a JSON-ready plist.
 DEPGRAPH is used when present to include dependency counts."
-  (let* ((sym (arch-elpa-pkg-name pkg))
-         (commit-info (arch-elpa--read-installed-commit sym))
+  (let* ((sym (arch-elp-pkg-name pkg))
+         (commit-info (arch-elp--read-installed-commit sym))
          (deps (when depgraph (arch-depgraph-dependencies depgraph sym)))
          (dependents (when depgraph (arch-depgraph-dependents depgraph sym))))
     (list :name (symbol-name sym)
-          :version (arch-elpa-pkg-version pkg)
-          :archive (arch-elpa-pkg-archive pkg)
-          :summary (arch-elpa-pkg-summary pkg)
-          :installed (arch-mcp--bool-json (arch-elpa-pkg-installed-p pkg))
-          :upgradeable (arch-mcp--bool-json (arch-elpa-pkg-upgradeable-p pkg))
-          :built_in (arch-mcp--bool-json (arch-elpa-pkg-built-in-p pkg))
+          :version (arch-elp-pkg-version pkg)
+          :archive (arch-elp-pkg-archive pkg)
+          :summary (arch-elp-pkg-summary pkg)
+          :installed (arch-mcp--bool-json (arch-elp-pkg-installed-p pkg))
+          :upgradeable (arch-mcp--bool-json (arch-elp-pkg-upgradeable-p pkg))
+          :built_in (arch-mcp--bool-json (arch-elp-pkg-built-in-p pkg))
           :tracked (arch-mcp--bool-json commit-info)
           :commit (or (plist-get commit-info :commit) "")
           :stream (if-let* ((st (plist-get commit-info :stream)))
                       (format "%s" st)
                     "")
-          :in_install_list (arch-mcp--bool-json (memq sym arch-elpa-packages-list))
-          :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elpa-upgrade-packages-list))
+          :in_install_list (arch-mcp--bool-json (memq sym arch-elp-packages-list))
+          :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elp-upgrade-packages-list))
           :dependencies_count (length deps)
           :dependents_count (length dependents))))
 
 (defun arch-mcp--elpa-filter-match-p (filter pkg depgraph)
   "Return non-nil if ELPA PKG matches FILTER using DEPGRAPH."
-  (let ((sym (arch-elpa-pkg-name pkg)))
+  (let ((sym (arch-elp-pkg-name pkg)))
     (pcase (or filter "all")
       ("all" t)
-      ("installed" (arch-elpa-pkg-installed-p pkg))
-      ("upgradeable" (arch-elpa-pkg-upgradeable-p pkg))
-      ("tracked" (not (null (arch-elpa--read-installed-commit sym))))
+      ("installed" (arch-elp-pkg-installed-p pkg))
+      ("upgradeable" (arch-elp-pkg-upgradeable-p pkg))
+      ("tracked" (not (null (arch-elp--read-installed-commit sym))))
       ("zero-dependencies"
-       (and (arch-elpa-pkg-installed-p pkg)
+       (and (arch-elp-pkg-installed-p pkg)
             depgraph
             (null (arch-depgraph-dependencies depgraph sym))))
       ("zero-dependents"
-       (and (arch-elpa-pkg-installed-p pkg)
+       (and (arch-elp-pkg-installed-p pkg)
             depgraph
             (null (arch-depgraph-dependents depgraph sym))))
       (_ (user-error "Unknown filter %S" filter)))))
@@ -176,12 +176,12 @@ DEPGRAPH is used when present to include dependency counts."
   "Ensure `package.el' tables are initialized without blocking.
 Calls CALLBACK with (ERR).  When `package-archive-contents' is nil,
 refreshes archives in a batch subprocess via
-`arch-elpa-refresh-archives-async'."
+`arch-elp-refresh-archives-async'."
   (unless (bound-and-true-p package--initialized)
     (package-initialize t))
   (if (bound-and-true-p package-archive-contents)
       (run-at-time 0 nil callback nil)
-    (arch-elpa-refresh-archives-async callback)))
+    (arch-elp-refresh-archives-async callback)))
 
 (defun arch-mcp--clean-stale-command (elpa-dir dry-run)
   "Return command line for a batch Emacs scanning or cleaning ELPA-DIR.
@@ -197,8 +197,8 @@ When DRY-RUN is non-nil, report stale entries without deleting."
                    (require 'cl-lib)
                    (require 'package)
                    (require 'seq)
-                   (require 'arch-elpa-bootstrap)
-                   (let ((entries (arch-elpa--collect-stale-package-entries ,elpa-dir)))
+                   (require 'arch-elp-bootstrap)
+                   (let ((entries (arch-elp--collect-stale-package-entries ,elpa-dir)))
                      (if ,(not (null dry-run))
                          (prin1 (list :dry_run t
                                       :stale_count (length entries)
@@ -474,7 +474,7 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                   :info (arch-mcp--normalize-info-plist info))))
         done)))))
 
-(mcpkit-register-tool 'arch_elpa_upgrade 'arch
+(mcpkit-register-tool 'arch_elp_upgrade 'arch
   :async t
   :description "Upgrade installed Emacs packages asynchronously. Name them in packages, or set all to upgrade everything with a newer archive version; archives refresh asynchronously at most once and up-to-date packages are skipped. reinstall forces reinstallation. Always dispatches in the background and returns immediately."
   :input-schema '(:type "object"
@@ -495,7 +495,7 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
     (arch-mcp--defer
      (lambda ()
        (arch-mcp--with-headless-prompts
-         (arch-elpa-ops-upgrade :packages packages
+         (arch-elp-ops-upgrade :packages packages
                                 :all all
                                 :refresh refresh
                                 :reinstall reinstall
@@ -503,11 +503,11 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                                 :pool-size pool-size)))
      done)))
 
-(mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elpa_upgrade")
+(mcpkit-register-tool-alias "elpaish_upgrade" "arch__arch_elp_upgrade")
 
-(mcpkit-register-tool 'arch_elpa_install 'arch
+(mcpkit-register-tool 'arch_elp_install 'arch
   :async t
-  :description "Install missing Emacs ELPA packages asynchronously via arch-elpa-bootstrap. Pass packages to install specific names, or omit to install configured bootstrap packages. Always dispatches in the background without blocking."
+  :description "Install missing Emacs ELPA packages asynchronously via arch-elp-bootstrap. Pass packages to install specific names, or omit to install configured bootstrap packages. Always dispatches in the background without blocking."
   :input-schema '(:type "object"
                   :properties (:packages (:type "array" :items (:type "string")
                                           :description "Package names to install (defaults to configured catalog)")
@@ -515,19 +515,19 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                                :async (:type "boolean" :description "Deprecated; installs always run asynchronously"))
                   :required [])
   (let* ((pkg-names (arch-mcp--list (plist-get args :packages)))
-         (targets (or (mapcar #'intern pkg-names) arch-elpa-packages-list))
+         (targets (or (mapcar #'intern pkg-names) arch-elp-packages-list))
          (refresh (arch-mcp--true args :refresh)))
     (unless targets
-      (user-error "No packages provided and `arch-elpa-packages-list' is empty"))
+      (user-error "No packages provided and `arch-elp-packages-list' is empty"))
     (arch-mcp--defer
      (lambda ()
        (arch-mcp--with-headless-prompts
-         (arch-elpa-install-packages targets :refresh refresh :async t)
+         (arch-elp-install-packages targets :refresh refresh :async t)
          (list :status "started"
                :packages (vconcat (mapcar #'symbol-name targets)))))
      done)))
 
-(mcpkit-register-tool 'arch_elpa_list 'arch
+(mcpkit-register-tool 'arch_elp_list 'arch
   :async t
   :description "List Emacs ELPA packages from the catalog with version, archive, status, dependency counts, and .elpaish-commit tracking metadata. Refreshes a cold archive cache asynchronously."
   :input-schema '(:type "object"
@@ -546,16 +546,16 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
        (if init-err
            (funcall done init-err nil)
          (condition-case err
-             (cl-letf (((symbol-function 'arch-elpa--ensure-initialized) #'ignore))
+             (cl-letf (((symbol-function 'arch-elp--ensure-initialized) #'ignore))
                (let* ((need-graph (member filter '("zero-dependencies" "zero-dependents")))
-                      (depgraph (when need-graph (arch-elpa-depgraph t)))
+                      (depgraph (when need-graph (arch-elp-depgraph t)))
                       (matches nil))
-                 (dolist (name (arch-elpa--all-names))
-                   (let ((pkg (arch-elpa--pkg-for-name name)))
+                 (dolist (name (arch-elp--all-names))
+                   (let ((pkg (arch-elp--pkg-for-name name)))
                      (when (and (arch-mcp--elpa-filter-match-p filter pkg depgraph)
                                 (or (null query)
                                     (string-match-p (regexp-quote query) (downcase (symbol-name name)))
-                                    (string-match-p (regexp-quote query) (downcase (arch-elpa-pkg-summary pkg)))))
+                                    (string-match-p (regexp-quote query) (downcase (arch-elp-pkg-summary pkg)))))
                        (push pkg matches))))
                  (setq matches (nreverse matches))
                  (let ((total (length matches))
@@ -568,7 +568,7 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                                                              slice)))))))
            (error (funcall done (error-message-string err) nil))))))))
 
-(mcpkit-register-tool 'arch_elpa_package_info 'arch
+(mcpkit-register-tool 'arch_elp_package_info 'arch
   :async t
   :description "Inspect metadata, installed directory, dependencies, reverse dependencies, and .elpaish-commit tracking info for an ELPA package. Refreshes a cold archive cache asynchronously."
   :input-schema '(:type "object"
@@ -582,40 +582,40 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
        (if init-err
            (funcall done init-err nil)
          (condition-case err
-             (cl-letf (((symbol-function 'arch-elpa--ensure-initialized) #'ignore))
+             (cl-letf (((symbol-function 'arch-elp--ensure-initialized) #'ignore))
                (let* ((sym (intern (string-trim pkg-str)))
-                      (installed (arch-elpa--installed-desc sym))
-                      (available (arch-elpa--available-desc sym))
-                      (pkg (arch-elpa--pkg-for-name sym))
-                      (graph (arch-elpa-depgraph t))
+                      (installed (arch-elp--installed-desc sym))
+                      (available (arch-elp--available-desc sym))
+                      (pkg (arch-elp--pkg-for-name sym))
+                      (graph (arch-elp-depgraph t))
                       (deps (when installed (arch-depgraph-dependencies graph sym)))
                       (dependents (when installed (arch-depgraph-dependents graph sym)))
-                      (commit-info (arch-elpa--read-installed-commit sym)))
+                      (commit-info (arch-elp--read-installed-commit sym)))
                  (unless (or installed available (package-built-in-p sym))
                    (user-error "Unknown ELPA package: %s" pkg-str))
                  (funcall done nil
                           (list :package (symbol-name sym)
-                                :version (arch-elpa-pkg-version pkg)
+                                :version (arch-elp-pkg-version pkg)
                                 :available_version (if available
                                                        (package-version-join (package-desc-version available))
                                                      "")
-                                :archive (arch-elpa-pkg-archive pkg)
-                                :summary (arch-elpa-pkg-summary pkg)
+                                :archive (arch-elp-pkg-archive pkg)
+                                :summary (arch-elp-pkg-summary pkg)
                                 :installed (arch-mcp--bool-json installed)
-                                :upgradeable (arch-mcp--bool-json (arch-elpa-pkg-upgradeable-p pkg))
-                                :built_in (arch-mcp--bool-json (arch-elpa-pkg-built-in-p pkg))
+                                :upgradeable (arch-mcp--bool-json (arch-elp-pkg-upgradeable-p pkg))
+                                :built_in (arch-mcp--bool-json (arch-elp-pkg-built-in-p pkg))
                                 :directory (if (and installed (fboundp 'package-desc-dir) (package-desc-dir installed))
                                                (package-desc-dir installed)
                                              "")
                                 :commit (or (plist-get commit-info :commit) "")
                                 :stream (if-let* ((st (plist-get commit-info :stream))) (format "%s" st) "")
-                                :in_install_list (arch-mcp--bool-json (memq sym arch-elpa-packages-list))
-                                :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elpa-upgrade-packages-list))
+                                :in_install_list (arch-mcp--bool-json (memq sym arch-elp-packages-list))
+                                :in_upgrade_list (arch-mcp--bool-json (memq sym arch-elp-upgrade-packages-list))
                                 :dependencies (vconcat (mapcar #'symbol-name deps))
                                 :dependents (vconcat (mapcar #'symbol-name dependents))))))
            (error (funcall done (error-message-string err) nil))))))))
 
-(mcpkit-register-tool 'arch_elpa_clean_stale 'arch
+(mcpkit-register-tool 'arch_elp_clean_stale 'arch
   :async t
   :description "Find or remove older duplicate package version directories under package-user-dir asynchronously in a batch subprocess. dry_run defaults to true; set dry_run=false to delete stale duplicates."
   :input-schema '(:type "object"
@@ -660,11 +660,11 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                  (let ((result (car (read-from-string out))))
                    (when (and (eq (plist-get result :dry_run) :json-false)
                               (> (or (plist-get result :deleted_count) 0) 0))
-                     (arch-elpa-schedule-quickstart-refresh))
+                     (arch-elp-schedule-quickstart-refresh))
                    (funcall done nil result))
                (error (funcall done (error-message-string parse-err) nil))))))))))
 
-(mcpkit-register-tool 'arch_elpa_refresh_quickstart 'arch
+(mcpkit-register-tool 'arch_elp_refresh_quickstart 'arch
   :async t
   :description "Synchronize package load paths, reactivate loaded packages, and regenerate the optimized package-quickstart file asynchronously."
   :input-schema '(:type "object"
@@ -686,10 +686,10 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
                      (lambda ()
                        (condition-case err
                            (arch-mcp--with-headless-prompts
-                             (arch-elpa-refresh-package-quickstart-async force finish))
+                             (arch-elp-refresh-package-quickstart-async force finish))
                          (error (funcall finish (error-message-string err) nil)))))
       (arch-mcp--with-headless-prompts
-        (arch-elpa-refresh-package-quickstart-async force finish)))))
+        (arch-elp-refresh-package-quickstart-async force finish)))))
 
 (mcpkit-register-tool 'arch_list_packages 'arch
   :async t
