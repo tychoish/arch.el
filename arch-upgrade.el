@@ -45,6 +45,17 @@ Accept strings, symbols, or lists of either.  Return the resulting list."
   (setq arch-upgrade-packages-list
         (arch-upgrade--names (append arch-upgrade-packages-list packages))))
 
+;;;###autoload
+(defun arch-register-package-group (group &rest packages)
+  "Register or append unique PACKAGES under GROUP in `arch-upgrade-package-groups'.
+GROUP is a symbol.  Accept strings, symbols, or lists of either."
+  (unless (symbolp group)
+    (user-error "Package group must be a symbol: %S" group))
+  (let* ((existing (cdr (assq group arch-upgrade-package-groups)))
+         (merged (arch-upgrade--names (append existing packages))))
+    (setf (alist-get group arch-upgrade-package-groups) merged)
+    merged))
+
 (defun arch-upgrade--format-target (target)
   "Return (HOST . LABEL) for an `arch' `hitl-plan' TARGET."
   (let ((host (or (plist-get target :host) "local"))
@@ -115,6 +126,13 @@ MODE is `upgrade' or `abs-install'."
     (setf (map-elt arch-upgrade--sessions (hitl-plan-id plan)) session)
     (let ((arch--operation-callback callback))
       (cond
+       ((eq mode 'install)
+        (let* ((method (arch-backend-default-install-method backend))
+               (fn (or (cdr (assq method (arch-backend-install-methods backend)))
+                       (cdr (car (arch-backend-install-methods backend))))))
+          (unless fn
+            (user-error "Backend does not support package installation"))
+          (funcall fn name)))
        ((eq mode 'abs-install)
         (let ((arch--aur-operation 'upgrade))
           (funcall (or (arch-backend-abs-install-fn (arch--aur-backend))
@@ -182,6 +200,12 @@ MODE is `upgrade' or `abs-install'."
   :label "upgrade system package"
   :describe (lambda () "upgrade")
   :apply (lambda () (arch-upgrade--dispatch-step 'upgrade)))
+
+(hitl-plan-register-op 'arch 'install
+  :key ?i
+  :label "install missing package"
+  :describe (lambda () "install")
+  :apply (lambda () (arch-upgrade--dispatch-step 'install)))
 
 (hitl-plan-register-op 'arch 'abs-install
   :key ?b
@@ -263,16 +287,137 @@ Return the review buffer, or nil when confirmation is declined."
         buf))))
 
 ;;;###autoload
-(defun arch-upgrade-group (group)
-  "Upgrade the configured package GROUP on the selected host."
+(defun arch-upgrade-group (group &optional batch)
+  "Upgrade the configured package GROUP on the selected host.
+When BATCH is non-nil (or with prefix arg), upgrade in a single batch per
+backend when supported."
   (interactive
    (list (intern (completing-read "Upgrade group: "
                                   (seq-map (lambda (entry) (symbol-name (car entry)))
                                            arch-upgrade-package-groups)
+                                  nil t))
+         current-prefix-arg))
+  (let ((names (or (cdr (assq group arch-upgrade-package-groups))
+                   (user-error "Unknown or empty package group: %s" group))))
+    (if batch
+        (arch-upgrade-batch names)
+      (arch-upgrade-packages names))))
+
+(defun arch-upgrade--partition-installed (names backend)
+  "Return (INSTALLED-NAMES . MISSING-NAMES) for NAMES on BACKEND."
+  (let ((installed (map-into (seq-map (lambda (pkg) (cons (arch-pkg-name pkg) t))
+                                      (funcall (arch-backend-list-fn backend)))
+                             '(hash-table :test equal)))
+        (present nil)
+        (missing nil))
+    (seq-do (lambda (name)
+              (if (map-elt installed name)
+                  (push name present)
+                (push name missing)))
+            names)
+    (cons (nreverse present) (nreverse missing))))
+
+;;;###autoload
+(defun arch-install-packages (&optional packages)
+  "Bootstrap-install any missing PACKAGES on the selected host.
+Packages already installed are skipped so this is safe on clean or
+partially configured environments.  Uses batch installation when the
+backend provides `install-batch-fn', otherwise runs a `hitl-plan'."
+  (interactive)
+  (let* ((names (or (arch-upgrade--names (or packages arch-upgrade-packages-list))
+                    (user-error "No packages configured")))
+         (backend (arch--default-backend))
+         (parts (arch-upgrade--partition-installed names backend))
+         (missing (cdr parts))
+         (host arch-host)
+         (backend-name arch-default-backend))
+    (cond
+     ((null missing)
+      (message "arch: all %d package(s) already installed on %s"
+               (length names) (or host "local"))
+      nil)
+     ((not (yes-or-no-p (format "Install %d missing package(s) on %s? "
+                                (length missing) (or host "local"))))
+      nil)
+     ((arch-backend-install-batch-fn backend)
+      (funcall (arch-backend-install-batch-fn backend) missing))
+     (t
+      (let* ((targets (seq-map (lambda (name)
+                                 (list :name name :host host :backend backend-name))
+                               missing))
+             (plan (hitl-plan-create
+                    :domain 'arch
+                    :description (format "Install %d missing packages on %s"
+                                         (length missing) (or host "local"))
+                    :targets targets
+                    :ops '(install)
+                    :metadata (list :host host :backend backend-name
+                                    :async t :pause-on-error t)))
+             (buf (hitl-plan-review plan nil)))
+        (if (bound-and-true-p arch-bury-progress-buffers)
+            (bury-buffer buf)
+          (pop-to-buffer buf))
+        (hitl-plan-execute-async
+         plan
+         :pause-on-error t
+         :on-finish (lambda (p) (map-delete arch-upgrade--sessions (hitl-plan-id p))))
+        buf)))))
+
+;;;###autoload
+(defun arch-install-group (group)
+  "Bootstrap-install missing packages from configured GROUP."
+  (interactive
+   (list (intern (completing-read "Install group: "
+                                  (seq-map (lambda (entry) (symbol-name (car entry)))
+                                           arch-upgrade-package-groups)
                                   nil t))))
-  (arch-upgrade-packages
+  (arch-install-packages
    (or (cdr (assq group arch-upgrade-package-groups))
        (user-error "Unknown or empty package group: %s" group))))
+
+;;;###autoload
+(defun arch-upgrade-batch (&optional packages)
+  "Upgrade PACKAGES in a single batch per backend when supported.
+Defaults to `arch-upgrade-packages-list'.  AUR packages are passed to
+`aur-batch-fn' when available; repository packages use `install-batch-fn'
+if available, otherwise falls back to `arch-upgrade-packages'."
+  (interactive)
+  (let* ((names (or (arch-upgrade--names (or packages arch-upgrade-packages-list))
+                    (user-error "No upgrade packages configured")))
+         (backend (arch--default-backend))
+         (installed (funcall (arch-backend-list-fn backend)))
+         (parts (arch-upgrade--partition-installed names backend))
+         (missing (cdr parts))
+         (foreign (when-let* ((fn (arch-backend-foreign-fn backend))) (funcall fn)))
+         (aur-backend (arch--aur-backend))
+         (aur-names nil)
+         (repo-names nil))
+    (when missing
+      (user-error "Packages not installed on %s: %s"
+                  (or arch-host "local") (string-join missing ", ")))
+    (seq-do (lambda (name)
+              (if (or (map-elt foreign name)
+                      (seq-some (lambda (pkg)
+                                  (and (equal (arch-pkg-name pkg) name)
+                                       (arch-pkg-aur-p pkg)))
+                                installed))
+                  (push name aur-names)
+                (push name repo-names)))
+            names)
+    (setq aur-names (nreverse aur-names))
+    (setq repo-names (nreverse repo-names))
+    (when (yes-or-no-p (format "Batch upgrade %d package(s) on %s? "
+                               (length names) (or arch-host "local")))
+      (let ((aur-batch (and aur-backend (arch-backend-aur-batch-fn aur-backend)))
+            (repo-batch (arch-backend-install-batch-fn backend)))
+        (when repo-names
+          (if repo-batch
+              (funcall repo-batch repo-names)
+            (arch-upgrade-packages repo-names)))
+        (when aur-names
+          (if aur-batch
+              (funcall aur-batch aur-names 'upgrade)
+            (arch-upgrade-packages aur-names)))))))
 
 (provide 'arch-upgrade)
 ;;; arch-upgrade.el ends here

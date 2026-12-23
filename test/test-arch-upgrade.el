@@ -262,5 +262,45 @@
           '(arch-dispatch arch-list-menu arch-info-menu
             arch-elp-list-menu arch-elp-info-menu)))
 
+(ert-deftest arch-upgrade-register-group-install-and-batch ()
+  "Test named group registration, bootstrap install of missing pkgs, and batch upgrade."
+  (let ((arch-upgrade-package-groups nil)
+        (arch-default-backend "mock-batch")
+        (arch-aur-backend "mock-aur")
+        (installed-batch nil)
+        (upgraded-aur nil)
+        (arch--backends (make-hash-table :test #'equal)))
+    (setf (map-elt arch--backends "mock-batch")
+          (arch-backend--make
+           :name "mock-batch"
+           :list-fn (lambda () (list (arch-pkg--make :name "pkg-a" :installed-p t)))
+           :install-batch-fn (lambda (names) (setq installed-batch names))
+           :foreign-fn (lambda () (let ((ht (make-hash-table :test #'equal)))
+                                    (setf (map-elt ht "aur-x") t)
+                                    ht))))
+    (setf (map-elt arch--backends "mock-aur")
+          (arch-backend--make
+           :name "mock-aur"
+           :aur-batch-fn (lambda (names op) (setq upgraded-aur (cons op names)))))
+    (should (equal '("pkg-a" "pkg-b")
+                   (arch-register-package-group 'daily "pkg-a" 'pkg-b "pkg-a")))
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+      (arch-install-group 'daily)
+      (should (equal installed-batch '("pkg-b")))
+      (setq installed-batch nil)
+      (arch-register-package-group 'aur-list "pkg-a" "aur-x")
+      (setf (map-elt arch--backends "mock-batch")
+            (arch-backend--make
+             :name "mock-batch"
+             :list-fn (lambda () (list (arch-pkg--make :name "pkg-a" :installed-p t)
+                                       (arch-pkg--make :name "aur-x" :installed-p t :aur-p t)))
+             :install-batch-fn (lambda (names) (setq installed-batch names))
+             :foreign-fn (lambda () (let ((ht (make-hash-table :test #'equal)))
+                                      (setf (map-elt ht "aur-x") t)
+                                      ht))))
+      (arch-upgrade-group 'aur-list t)
+      (should (equal installed-batch '("pkg-a")))
+      (should (equal upgraded-aur '(upgrade "aur-x"))))))
+
 (provide 'test-arch-upgrade)
 ;;; test-arch-upgrade.el ends here
