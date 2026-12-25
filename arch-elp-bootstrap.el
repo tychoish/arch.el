@@ -20,6 +20,9 @@
 (require 'package)
 (require 'seq)
 (require 'subr-x)
+;; Cold-bootstrap invariant: `init.el' installs `arch' via `package-install'
+;; before invoking `arch-elp-bootstrap', which pulls `logx' from
+;; `Package-Requires'.
 (require 'logx)
 (require 'annotated-completing-read)
 (require 'hitl-plan)
