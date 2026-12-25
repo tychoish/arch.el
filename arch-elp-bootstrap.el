@@ -39,8 +39,12 @@
 (declare-function elpaish-install--package-quickstart-refresh-optimize "elpaish-install" (orig-fn &rest args))
 (declare-function elpaish-recipe-p "elpaish" (object))
 (declare-function elpaish-recipe-name "elpaish" (recipe))
+(declare-function elpaish-recipe-repository-path "elpaish" (recipe))
 (declare-function elpaish-recipe-files "elpaish" (recipe))
 (declare-function elpaish-recipe-summary "elpaish" (recipe))
+(declare-function copy-elpaish-recipe "elpaish" (recipe))
+(declare-function elpaish--remote-url-p "elpaish" (path))
+(declare-function elpaish-recipe-name-from-url "elpaish-recipes" (url))
 (declare-function elpaish-build-package "elpaish" (recipe &optional stream output-directory-path))
 (declare-function elpaish-load-packages "elpaish-recipes" (&optional files))
 (declare-function elpaish-resolve-recipe "elpaish-recipes" (pkg))
@@ -61,8 +65,10 @@
 (defvar elpaish-bootstrap-packages)
 (defvar elpaish-parallel-jobs)
 (defvar elpaish-registry)
+(defvar elpaish-recipe-local-search-dirs)
 (defvar elpaish-release-mode)
 (defvar elpaish-sign-packages)
+(defvar elpaish-work-dir)
 (defvar elpaish--last-build-error)
 (defvar package-archive-priorities)
 (defvar package--downloads-in-progress)
@@ -2640,12 +2646,130 @@ control execution."
               (error "Failed to install repository package: %s" package)))
       res)))
 
+(defun arch-elp--normalize-git-url (url)
+  "Return canonical host/path string for Git URL, or nil."
+  (when (and (stringp url) (not (string-empty-p (string-trim url))))
+    (let ((s (string-trim-right (string-trim url) "/+")))
+      (setq s (string-remove-suffix ".git" s))
+      (cond
+       ((string-match "\\`git@\\([^:]+\\):\\(.+\\)\\'" s)
+        (downcase (format "%s/%s" (match-string 1 s) (match-string 2 s))))
+       ((string-match "\\`\\(?:https?\\|ssh\\|git\\)://\\(?:[^@]+@\\)?\\([^/]+\\)/\\(.+\\)\\'" s)
+        (downcase (format "%s/%s" (match-string 1 s) (match-string 2 s))))
+       (t (downcase s))))))
+
+(defun arch-elp--remote-url-string-p (value)
+  "Return non-nil when VALUE looks like a remote Git URL."
+  (if (fboundp 'elpaish--remote-url-p)
+      (elpaish--remote-url-p value)
+    (and (stringp value)
+         (string-match-p "\\`\\(?:https?://\\|git@\\|git://\\|ssh://\\)" value))))
+
+(defun arch-elp--git-origin-url (dir)
+  "Return origin remote URL for Git checkout DIR, or nil."
+  (when (and dir (file-exists-p (expand-file-name ".git" dir)))
+    (if (fboundp 'elpaish--git-string)
+        (ignore-errors (elpaish--git-string dir "remote" "get-url" "origin"))
+      (with-temp-buffer
+        (when (zerop (call-process "git" nil t nil "-C" (expand-file-name dir)
+                                   "remote" "get-url" "origin"))
+          (let ((out (string-trim (buffer-string))))
+            (unless (string-empty-p out) out)))))))
+
+(defun arch-elp--url-candidate-names (url &optional explicit-name)
+  "Return distinct candidate directory names for remote Git URL.
+EXPLICIT-NAME, when provided, is tried first."
+  (let* ((clean (string-trim-right url "/+"))
+         (base (string-remove-suffix ".git" (file-name-nondirectory clean)))
+         (stem (if (fboundp 'elpaish-recipe-name-from-url)
+                   (elpaish-recipe-name-from-url url)
+                 (string-remove-suffix ".el" base)))
+         (el-stem (unless (string-suffix-p ".el" stem) (concat stem ".el")))
+         (exp (and explicit-name
+                   (if (symbolp explicit-name) (symbol-name explicit-name) explicit-name))))
+    (seq-uniq (delq nil (list exp base stem el-stem)))))
+
+(defun arch-elp--find-local-checkout (url &optional explicit-name)
+  "Return existing local Git checkout matching remote URL, or nil.
+Checks registered recipes in `elpaish-registry', `elpaish-work-dir',
+`elpaish-recipe-local-search-dirs', and \"external/\" directories."
+  (let ((target-norm (arch-elp--normalize-git-url url))
+        (names (arch-elp--url-candidate-names url explicit-name)))
+    (or (when (and (boundp 'elpaish-registry) (hash-table-p elpaish-registry)
+                   (fboundp 'elpaish--local-repo-path))
+          (seq-some (lambda (recipe)
+                      (let ((rurl (and (fboundp 'elpaish-recipe-repository-path)
+                                       (elpaish-recipe-repository-path recipe))))
+                        (when (and (stringp rurl)
+                                   (equal target-norm (arch-elp--normalize-git-url rurl)))
+                          (elpaish--local-repo-path recipe))))
+                    (map-values elpaish-registry)))
+        (let ((roots (delq nil
+                           (append (and (boundp 'elpaish-recipe-local-search-dirs)
+                                        elpaish-recipe-local-search-dirs)
+                                   (list "~/src/"
+                                         (expand-file-name "external/" user-emacs-directory)
+                                         (expand-file-name "external/" default-directory))
+                                   (and (boundp 'elpaish-work-dir)
+                                        (stringp elpaish-work-dir)
+                                        (list elpaish-work-dir))))))
+          (seq-some
+           (lambda (root)
+             (let ((rdir (expand-file-name root)))
+               (when (file-directory-p rdir)
+                 (seq-some (lambda (name)
+                             (let* ((cand (expand-file-name name rdir))
+                                    (origin (and (file-directory-p cand)
+                                                 (arch-elp--git-origin-url cand))))
+                               (when (and origin
+                                          (equal target-norm
+                                                 (arch-elp--normalize-git-url origin)))
+                                 cand)))
+                           names))))
+           (seq-uniq roots))))))
+
+(defun arch-elp--resolve-local-repository (repository &optional options)
+  "Resolve REPOSITORY to an extant local checkout when one exists.
+OPTIONS is the plist passed to `arch-elp-install-local'.  Returns the
+local directory (or updated recipe copy) to avoid cloning."
+  (cond
+   ((and (fboundp 'elpaish-recipe-p) (elpaish-recipe-p repository))
+    (let* ((target (and (fboundp 'elpaish-recipe-repository-path)
+                        (elpaish-recipe-repository-path repository)))
+           (local (or (and (fboundp 'elpaish--local-repo-path)
+                           (elpaish--local-repo-path repository))
+                      (and (arch-elp--remote-url-string-p target)
+                           (arch-elp--find-local-checkout
+                            target (and (fboundp 'elpaish-recipe-name)
+                                        (elpaish-recipe-name repository))))))
+           (idx (and local
+                     (arch-elp--remote-url-string-p target)
+                     (fboundp 'copy-elpaish-recipe)
+                     (cl-position 'repository-path
+                                  (mapcar #'car (cl-struct-slot-info 'elpaish-recipe))))))
+      (if idx
+          (let ((copy (copy-elpaish-recipe repository)))
+            (aset copy idx local)
+            (message "arch-elp: using local checkout %s for %s" local target)
+            copy)
+        repository)))
+   ((arch-elp--remote-url-string-p repository)
+    (if-let* ((local (arch-elp--find-local-checkout
+                      repository (plist-get options :name))))
+        (progn
+          (message "arch-elp: using local checkout %s for %s" local repository)
+          local)
+      repository))
+   (t repository)))
+
 ;;;###autoload
 (defun arch-elp-install-local (&optional repository &rest options)
   "Build REPOSITORY and install its package in the current Emacs session.
 REPOSITORY may be a local directory, Git URL, `elpaish-recipe', or a scope
 symbol (`installed', `upgrade', `all').  OPTIONS are passed to
-`elpaish-build-source-artifact' or `arch-elp-install-local-packages'."
+`elpaish-build-source-artifact' or `arch-elp-install-local-packages'.
+When REPOSITORY is a Git URL or remote recipe with an extant local
+checkout, builds directly from that checkout instead of cloning."
   (interactive
    (list (let ((input (read-string
                        "Repository directory, Git URL, or scope (installed/upgrade/all, default installed): ")))
@@ -2663,10 +2787,11 @@ symbol (`installed', `upgrade', `all').  OPTIONS are passed to
    (t
     (unless (fboundp 'elpaish-build-source-artifact)
       (user-error "Local source builds require `elpaish'; load `elpaish-recipes' first"))
-    (let ((temp-dir (make-temp-file "arch-elp-local-" t)))
+    (let ((effective-repo (arch-elp--resolve-local-repository repository options))
+          (temp-dir (make-temp-file "arch-elp-local-" t)))
       (unwind-protect
           (let* ((built (elpaish-build-source-artifact
-                         repository :output-dir temp-dir :stream 'snapshot :options options))
+                         effective-repo :output-dir temp-dir :stream 'snapshot :options options))
                  (artifact (plist-get built :artifact))
                  (recipe (plist-get built :recipe))
                  (clean-hash (plist-get built :clean-hash))

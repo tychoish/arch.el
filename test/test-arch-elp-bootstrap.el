@@ -415,6 +415,44 @@
         (should (equal installed-artifact
                        '(localpkg "/tmp/mock-repo/localpkg-1.0.el")))))))
 
+(ert-deftest arch-elp-bootstrap-test-install-local-reuses-existing-checkout ()
+  "Remote URL passed to `arch-elp-install-local' reuses matching local checkout."
+  (let* ((root (make-temp-file "arch-elp-src-" t))
+         (wrong-dir (expand-file-name "demo" root))
+         (match-dir (expand-file-name "demo.el" root))
+         (seen-repo nil)
+         (desc (package-desc-create :name 'demo :version '(1 0) :dir "/tmp/demo-1.0")))
+    (dlet ((elpaish-recipe-local-search-dirs (list root))
+           (elpaish-registry (make-hash-table :test #'equal))
+           (elpaish-work-dir (expand-file-name "work" root)))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name ".git" wrong-dir) t)
+            (make-directory (expand-file-name ".git" match-dir) t)
+            (cl-letf (((symbol-function 'elpaish-recipe-name-from-url)
+                       (lambda (_url) "demo"))
+                      ((symbol-function 'arch-elp--git-origin-url)
+                       (lambda (dir)
+                         (cond
+                          ((equal (file-truename dir) (file-truename wrong-dir))
+                           "https://github.com/other/demo.git")
+                          ((equal (file-truename dir) (file-truename match-dir))
+                           "git@github.com:tychoish/demo.el.git"))))
+                      ((symbol-function 'elpaish-build-source-artifact)
+                       (lambda (repo &rest _args)
+                         (setq seen-repo repo)
+                         (list :artifact (expand-file-name "demo-1.0.el" repo)
+                               :recipe 'mock-recipe
+                               :clean-hash "hash123"
+                               :name "demo")))
+                      ((symbol-function 'arch-elp--install-built-artifact)
+                       (lambda (pkg _artifact &rest _)
+                         (list :status :installed :pkg pkg :desc desc))))
+              (let ((res (arch-elp-install-local "https://github.com/tychoish/demo.el")))
+                (should (eq res desc))
+                (should (equal (file-truename seen-repo) (file-truename match-dir))))))
+        (delete-directory root t)))))
+
 (ert-deftest arch-elp-bootstrap-test-replacement-commands-autoloaded-and-interactive ()
   "All `arch-elp-*' replacement commands have autoload cookies and are interactive."
   (let* ((src-dir (file-name-directory (or (locate-library "arch-elp-bootstrap")
