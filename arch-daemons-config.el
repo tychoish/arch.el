@@ -18,6 +18,7 @@
 (require 'map)
 (require 'subr-x)
 (require 'yaml)
+(require 'logx)
 (require 'arch-daemons)
 
 (defgroup arch-daemons-config nil
@@ -226,8 +227,9 @@ When FILE is non-nil, write output to FILE.  Returns YAML string."
     (when file
       (with-temp-file file
         (insert yaml-str))
-      (message "arch-daemons-config: exported %d services to %s"
-               (length sorted-specs) file))
+      (logx-info :cat 'arch.daemons :echo t
+                 :msg (format "arch-daemons-config: exported %d services to %s"
+                              (length sorted-specs) file)))
     yaml-str))
 
 ;;;###autoload
@@ -264,10 +266,12 @@ otherwise treat it as a YAML text string."
                   (apply #'arch-daemons-register-service
                          (plist-get spec :name) spec)
                   (cl-incf count)))))
-          (message "arch-daemons-config: imported %d services" count)
+          (logx-info :cat 'arch.daemons :echo t
+                     :msg (format "arch-daemons-config: imported %d services" count))
           count)
       (let ((count (arch-daemons-config--import-yaml-fallback content)))
-        (message "arch-daemons-config: imported %d services via fallback parser" count)
+        (logx-warn :cat 'arch.daemons :echo t
+                   :msg (format "arch-daemons-config: imported %d services via fallback parser" count))
         count))))
 
 (provide 'arch-daemons-config)

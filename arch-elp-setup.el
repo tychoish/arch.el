@@ -30,6 +30,7 @@
 (require 'package)
 (require 'seq)
 (require 'subr-x)
+(require 'logx)
 (require 'hitl-plan)
 
 (declare-function arch--default-backend "arch" ())
@@ -467,7 +468,8 @@ ACTION is `installed', `upgraded', or `sync'."
     (when (and (boundp 'eaf-python-command)
                (not (equal (expand-file-name (format "%s" eaf-python-command))
                            (expand-file-name venv-py))))
-      (message "[arch-elp-setup] Tip: set `eaf-python-command' to %S" venv-py))
+      (logx-info :cat 'arch.elp :echo t
+                 :msg (format "[arch-elp-setup] Tip: set `eaf-python-command' to %S" venv-py)))
     t))
 
 (defun arch-elp-setup--op-restart-process ()
@@ -614,18 +616,20 @@ eligible steps; otherwise stage a `hitl-plan' for review."
          (when non-os-plan
            (hitl-plan-execute non-os-plan))
          (when os-plan
-           (message "[arch-elp-setup] Staged OS dependency plan %s for %s"
-                    (hitl-plan-id os-plan) (plist-get info :pkg)))
+           (logx-info :cat 'arch.elp :echo t
+                      :msg (format "[arch-elp-setup] Staged OS dependency plan %s for %s"
+                                   (hitl-plan-id os-plan) (plist-get info :pkg))))
          (or os-plan non-os-plan)))
       (_
        (let ((plan (arch-elp-setup-stage-plan info)))
          (when (and execute-p plan)
            (hitl-plan-execute plan))
          (when (and plan (not execute-p))
-           (message "[arch-elp-setup] Staged setup plan %s for %s (%s)"
-                    (hitl-plan-id plan)
-                    (plist-get info :pkg)
-                    (mapconcat #'symbol-name ops ", ")))
+           (logx-info :cat 'arch.elp :echo t
+                      :msg (format "[arch-elp-setup] Staged setup plan %s for %s (%s)"
+                                   (hitl-plan-id plan)
+                                   (plist-get info :pkg)
+                                   (mapconcat #'symbol-name ops ", "))))
          plan)))))
 
 ;;;###autoload
@@ -666,9 +670,10 @@ prefix argument interactively), execute the staged plan immediately."
     (let ((plans (nreverse plans)))
       (when (called-interactively-p 'any)
         (if plans
-            (message "[arch-elp-setup] %s %d setup plan(s)"
-                     (if execute "Executed" "Staged") (length plans))
-          (message "[arch-elp-setup] All external setups are up to date")))
+            (logx-info :cat 'arch.elp :echo t
+                       :msg (format "[arch-elp-setup] %s %d setup plan(s)"
+                                    (if execute "Executed" "Staged") (length plans)))
+          (logx-echo "[arch-elp-setup] All external setups are up to date")))
       plans)))
 
 (provide 'arch-elp-setup)

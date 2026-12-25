@@ -26,6 +26,7 @@
 (require 'transient)
 (require 'json)
 (require 'url)
+(require 'logx)
 (require 'arch)
 (require 'sprite)
 (require 'sprite-daemon)
@@ -643,7 +644,7 @@ Uses `systemctl-status' when `systemctl.el' is active, or journal logs."
      ((and (fboundp 'sprite--log-buffer-name)
            (get-buffer (sprite--log-buffer-name name)))
       (pop-to-buffer (sprite--log-buffer-name name)))
-     (t (message "No log buffer available for sprite %s" name)))))
+     (t (logx-echo "No log buffer available for sprite %s" name)))))
 
 ;; 4. docker
 (defun arch-daemons-docker--parse-line (line)
@@ -1171,8 +1172,9 @@ Annotates items with `arch-daemons-config' and optional RESTART-MAP."
         (condition-case err
             (push (funcall fn) item-groups)
           (error
-           (message "arch-daemons: error fetching %s: %s"
-                    provider-sym (error-message-string err))))))
+           (logx-error :cat 'arch.daemons
+                       :msg (format "arch-daemons: error fetching %s: %s"
+                                    provider-sym (error-message-string err)))))))
     (let ((all-items (apply #'append (nreverse item-groups))))
       (arch-daemons-config-annotate-entries all-items)
       (arch-daemons--annotate-restarts all-items restart-map))))
@@ -1233,7 +1235,7 @@ Annotates items with `arch-daemons-config' and optional RESTART-MAP."
         arch-daemons-hidden-states nil
         arch-daemons--only-needs-restart nil)
   (arch-daemons-refresh)
-  (message "arch-daemons: all filters cleared"))
+  (logx-echo "arch-daemons: all filters cleared"))
 
 (defun arch-daemons-filter-toggle-systemd-user ()
   "Toggle visibility of systemd-user daemons."
@@ -1468,11 +1470,11 @@ Annotates items with `arch-daemons-config' and optional RESTART-MAP."
                       (mapconcat #'symbol-name arch-daemons-hidden-states ","))
               hidden-info))
       (if hidden-info
-          (message "arch-daemons: %d items shown (%d hidden: %s)"
-                   (length filtered)
-                   (- (length items) (length filtered))
-                   (string-join (nreverse hidden-info) "; "))
-        (message "arch-daemons: %d items" (length items))))))
+          (logx-echo "arch-daemons: %d items shown (%d hidden: %s)"
+                     (length filtered)
+                     (- (length items) (length filtered))
+                     (string-join (nreverse hidden-info) "; "))
+        (logx-echo "arch-daemons: %d items" (length items))))))
 
 ;;;###autoload
 (defun arch-daemons-check-restarts (&optional upgraded-pkgs)
@@ -1486,7 +1488,8 @@ UPGRADED-PKGS is an optional list of recently upgraded package names."
     (setq arch-daemons--restart-map table)
     (when (derived-mode-p 'arch-daemons-mode)
       (arch-daemons-refresh))
-    (message "arch-daemons: %d daemon(s) flagged for restart" (length restarts))
+    (logx-info :cat 'arch.daemons :echo t
+               :msg (format "arch-daemons: %d daemon(s) flagged for restart" (length restarts)))
     restarts))
 
 ;;;###autoload
@@ -1524,12 +1527,14 @@ MESSAGE-FMT is the format string for the status message."
     (if-let* ((fn (and provider (funcall accessor-fn provider))))
         (progn
           (funcall fn (arch-daemons-item-id item))
-          (message message-fmt
-                   (arch-daemons-item-name item)
-                   (arch-daemons-item-provider item))
+          (logx-info :cat 'arch.daemons :echo t
+                     :msg (format message-fmt
+                                  (arch-daemons-item-name item)
+                                  (arch-daemons-item-provider item)))
           (arch-daemons-refresh))
-      (message "Action '%s' not supported for provider %s"
-               action-name (arch-daemons-item-provider item)))))
+      (logx-warn :cat 'arch.daemons :echo t
+                 :msg (format "Action '%s' not supported for provider %s"
+                              action-name (arch-daemons-item-provider item))))))
 
 (defun arch-daemons-start ()
   "Start the daemon at point."
@@ -1617,7 +1622,8 @@ MESSAGE-FMT is the format string for the status message."
        (if (eq mgr 'user)
            '("systemctl" "--user" "daemon-reload")
          '("sudo" "systemctl" "daemon-reload"))))
-    (message "Reloaded systemd %s daemon" mgr)
+    (logx-info :cat 'arch.daemons :echo t
+               :msg (format "Reloaded systemd %s daemon" mgr))
     (when (derived-mode-p 'arch-daemons-mode)
       (arch-daemons-refresh))))
 
@@ -1659,8 +1665,8 @@ MESSAGE-FMT is the format string for the status message."
          (provider (arch-daemons-get-provider (arch-daemons-item-provider item))))
     (if-let* ((fn (and provider (arch-daemons-provider-logs-fn provider))))
         (funcall fn (arch-daemons-item-id item))
-      (message "No log handler available for provider %s"
-               (arch-daemons-item-provider item)))))
+      (logx-echo "No log handler available for provider %s"
+                 (arch-daemons-item-provider item)))))
 
 (defun arch-daemons-inspect ()
   "Inspect details for the daemon at point."
@@ -1675,7 +1681,7 @@ MESSAGE-FMT is the format string for the status message."
   "Trigger declarative config verification and refresh dashboard."
   (interactive)
   (arch-daemons-refresh)
-  (message "arch-daemons: declarative config verification updated"))
+  (logx-echo "arch-daemons: declarative config verification updated"))
 
 ;;; Transient Menus
 

@@ -8,6 +8,7 @@
 ;;; Code:
 
 (require 'arch)
+(require 'logx)
 (require 'hitl-plan)
 (require 'hitl-plan-ui)
 
@@ -334,8 +335,8 @@ backend provides `install-batch-fn', otherwise runs a `hitl-plan'."
          (backend-name arch-default-backend))
     (cond
      ((null missing)
-      (message "arch: all %d package(s) already installed on %s"
-               (length names) (or host "local"))
+      (logx-echo "arch: all %d package(s) already installed on %s"
+                 (length names) (or host "local"))
       nil)
      ((not (yes-or-no-p (format "Install %d missing package(s) on %s? "
                                 (length missing) (or host "local"))))

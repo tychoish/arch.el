@@ -2,7 +2,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0") (mcpkit "0.1.0") (hitl "0.1.0") (sprite "0.1"))
+;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (annotated-completing-read "0.1.0") (dashux "0.1") (yaml "0.5.0") (compat "30.0.0.0") (mcpkit "0.1.0") (hitl "0.1.0") (sprite "0.1") (logx "0.1"))
 ;; Keywords: tools, package, arch, elpa
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -29,6 +29,7 @@
 (require 'transient)
 (require 'annotated-completing-read)
 (require 'dashux)
+(require 'logx)
 (require 'compat)
 
 (autoload 'arch-upgrade-packages "arch-upgrade" nil t)
@@ -364,7 +365,7 @@ actually populated\".")
   (clrhash arch--info-cache)
   (arch-depgraph-clear)
   (setq arch--cache-populated-p nil)
-  (message "arch: package cache cleared"))
+  (logx-info :cat 'arch :echo t :msg "arch: package cache cleared"))
 
 ;;;###autoload
 (defun arch-cache-reload ()
@@ -374,7 +375,9 @@ actually populated\".")
   (arch-depgraph-clear)
   (setq arch--cache-populated-p nil)
   (arch--populate-cache)
-  (message "arch: cache reloaded (%d packages)" (hash-table-count arch--info-cache)))
+  (logx-info :cat 'arch :echo t
+             :msg (format "arch: cache reloaded (%d packages)"
+                          (hash-table-count arch--info-cache))))
 
 (defun arch--pacman-populate-cache ()
   "Populate info cache from `pacman -Qi', referencing `pacman -Sl' for repo."
@@ -602,7 +605,7 @@ Calls CALLBACK with (EXIT-CODE STDOUT) when the process finishes."
 (defun arch-install-recompile-disabled ()
   "Inform the user that recompile is disabled in arch install buffers."
   (interactive)
-  (message "Recompile is disabled in arch install buffers; new commands are appended."))
+  (logx-echo "Recompile is disabled in arch install buffers; new commands are appended."))
 
 (defun arch-install-kill-process ()
   "Send SIGKILL to the running arch process in the current buffer."
@@ -611,7 +614,8 @@ Calls CALLBACK with (EXIT-CODE STDOUT) when the process finishes."
       (if (process-live-p proc)
           (progn
             (kill-process proc)
-            (message "Sent SIGKILL to process %s" (process-name proc)))
+            (logx-info :cat 'arch :echo t
+                       :msg (format "Sent SIGKILL to process %s" (process-name proc))))
         (user-error "Process %s is not running" (process-name proc)))
     (user-error "No process in current buffer")))
 
@@ -622,7 +626,8 @@ Calls CALLBACK with (EXIT-CODE STDOUT) when the process finishes."
       (if (process-live-p proc)
           (progn
             (interrupt-process proc)
-            (message "Sent SIGINT to process %s" (process-name proc)))
+            (logx-info :cat 'arch :echo t
+                       :msg (format "Sent SIGINT to process %s" (process-name proc))))
         (user-error "Process %s is not running" (process-name proc)))
     (user-error "No process in current buffer")))
 
@@ -633,7 +638,8 @@ Calls CALLBACK with (EXIT-CODE STDOUT) when the process finishes."
       (if (process-live-p proc)
           (progn
             (stop-process proc)
-            (message "Sent SIGTSTP to process %s" (process-name proc)))
+            (logx-info :cat 'arch :echo t
+                       :msg (format "Sent SIGTSTP to process %s" (process-name proc))))
         (user-error "Process %s is not running" (process-name proc)))
     (user-error "No process in current buffer")))
 
@@ -720,7 +726,9 @@ backend so queued commands cannot be redirected by a later host change."
           (setq arch--worker-queue
                 (nconc arch--worker-queue
                        (list (list args op pkgs directory callback context))))
-          (message "Queued arch operation: %s" (mapconcat #'identity args " "))
+          (logx-info :cat 'arch :echo t
+                     :msg (format "Queued arch operation: %s"
+                                  (mapconcat #'identity args " ")))
           nil)
       (arch--init-install-buffer buf)
       (let* ((target (file-name-as-directory (or directory (expand-file-name "~/"))))
@@ -849,7 +857,9 @@ and build-percentage output), and auto-scrolling displaying windows."
                    (run-hook-with-args 'arch-after-remove-hook (arch--ensure-pkg pkg))))))
             ('upgrade-all
              (run-hooks 'arch-after-upgrade-all-hook)))))
-    (error (message "Arch completion hook failed: %s" (error-message-string err))))
+    (error (logx-error :cat 'arch
+                       :msg (format "Arch completion hook failed: %s"
+                                    (error-message-string err)))))
   (when (and (memq (process-status proc) '(exit signal))
              (process-get proc 'arch-worker) arch--worker-queue)
     (arch--worker-next))
@@ -858,7 +868,9 @@ and build-percentage output), and auto-scrolling displaying windows."
       (process-put proc 'arch-callback nil)
       (condition-case err
           (funcall callback proc)
-        (error (message "Arch worker callback failed: %s" (error-message-string err)))))))
+        (error (logx-error :cat 'arch
+                           :msg (format "Arch worker callback failed: %s"
+                                        (error-message-string err))))))))
 
 (defun arch--worker-next ()
   "Start the next queued operation, reporting startup errors to its driver."
@@ -867,12 +879,15 @@ and build-percentage output), and auto-scrolling displaying windows."
       (condition-case err
           (apply #'arch--worker-run operation)
         (error
-         (message "Arch worker could not start: %s" (error-message-string err))
+         (logx-error :cat 'arch :echo t
+                     :msg (format "Arch worker could not start: %s"
+                                  (error-message-string err)))
          (when-let* ((callback (nth 4 operation)))
            (condition-case callback-error
                (funcall callback nil)
-             (error (message "Arch worker callback failed: %s"
-                             (error-message-string callback-error)))))
+             (error (logx-error :cat 'arch
+                                :msg (format "Arch worker callback failed: %s"
+                                             (error-message-string callback-error))))))
          (arch--worker-next))))))
 ;;; Parsers
 
@@ -1115,7 +1130,8 @@ list display once info is fetched and cached via `arch-list-fetch-info'."
 packages are not covered.  Pacman has no visibility into AUR package
 versions, so upgrading those requires rebuilding individually via
 `arch-abs-install'."
-  (message "arch: upgrading via pacman only — AUR/foreign packages will not be upgraded")
+  (logx-warn :cat 'arch :echo t
+             :msg "arch: upgrading via pacman only — AUR/foreign packages will not be upgraded")
   (arch--pacman-upgrade-all))
 
 ;;; Pacman system operations
@@ -1610,7 +1626,9 @@ lookup used by the package list view."
                 (kill-buffer buf)
                 (setq killed (1+ killed))))
             (buffer-list))
-    (message "arch: killed %d info buffer%s" killed (if (= killed 1) "" "s"))))
+    (logx-info :cat 'arch :echo t
+               :msg (format "arch: killed %d info buffer%s"
+                            killed (if (= killed 1) "" "s")))))
 
 ;;;###autoload
 (defun arch-kill-progress-buffers ()
@@ -1625,9 +1643,12 @@ Buffers with a still-running process are left alone."
                   (kill-buffer buf)
                   (setq killed (1+ killed)))))
             (buffer-list))
-    (message "arch: killed %d progress buffer%s%s"
-             killed (if (= killed 1) "" "s")
-             (if (> skipped 0) (format " (%d still running, skipped)" skipped) ""))))
+    (logx-info :cat 'arch :echo t
+               :msg (format "arch: killed %d progress buffer%s%s"
+                            killed (if (= killed 1) "" "s")
+                            (if (> skipped 0)
+                                (format " (%d still running, skipped)" skipped)
+                              "")))))
 
 ;;;###autoload
 (defun arch-kill-buffers ()
@@ -1925,7 +1946,7 @@ Wide mode: w toggles all-packages view (installed-only vs full sync DB).
   (setq arch--list-search nil
         arch--list-wide (not arch--list-wide))
   (arch-list-refresh)
-  (message "arch: %s" (if arch--list-wide "showing all packages" "showing installed only")))
+  (logx-echo "arch: %s" (if arch--list-wide "showing all packages" "showing installed only")))
 
 (defun arch-list-refresh ()
   "Refresh the arch package list buffer."
@@ -2259,7 +2280,7 @@ Useful for AUR stub entries (version \"<aur>\") added by the widened list."
   (interactive)
   (let* ((pkg (arch-list--pkg-at-point))
          (name (arch-pkg-name pkg)))
-    (message "arch: fetching info for %s..." name)
+    (logx-echo "arch: fetching info for %s..." name)
     (arch--cached-info name)
     (let ((new-entry (arch--build-list-entry pkg arch--marked)))
       (setq arch--all-entries
@@ -2268,7 +2289,7 @@ Useful for AUR stub entries (version \"<aur>\") added by the widened list."
       (unless arch--filter
         (setq tabulated-list-entries arch--all-entries)))
     (tabulated-list-print t)
-    (message "arch: info fetched for %s" name)))
+    (logx-echo "arch: info fetched for %s" name)))
 
 (defun arch-list-remove ()
   "Remove the package at point."
@@ -2556,13 +2577,14 @@ individually via `arch-abs-install'."
 (declare-function alert "alert")
 
 (defun arch--notify (text)
-  "Display TEXT using alert when available, otherwise a message."
+  "Display TEXT using alert when available, otherwise echo-only display."
+  (logx-info :cat 'arch :msg text)
   (condition-case nil
       (progn
         (unless (fboundp 'alert)
           (require 'alert))
         (alert text :title "Arch Package Manager"))
-    (error (message "%s" text))))
+    (error (logx--echo-display text))))
 
 ;;;###autoload
 (defun arch-alert-after-install (pkg)

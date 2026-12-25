@@ -24,6 +24,7 @@
 (require 'tabulated-list)
 (require 'transient)
 (require 'arch)
+(require 'logx)
 (require 'compat)
 
 ;;; File format
@@ -75,7 +76,9 @@ than a fully-specified path) signal a `user-error' when this is unset."
                      (cons 'packages packages))))
     (with-temp-file file
       (insert (yaml-encode data) "\n"))
-    (message "arch-sets: exported %d packages to %s" (length packages) file)))
+    (logx-info :cat 'arch.sets :echo t
+               :msg (format "arch-sets: exported %d packages to %s"
+                            (length packages) file))))
 
 ;;; Backend resolution + batch install
 
@@ -98,8 +101,9 @@ rather than treating an unknown/newer backend as an error."
   (let ((backend-name (arch-sets--resolve-backend-name entry)))
     (or (and backend-name (map-elt arch--backends backend-name))
         (progn
-          (message "arch-sets: skipping %s — unregistered backend for source %S"
-                   (alist-get 'name entry) (alist-get 'source entry))
+          (logx-warn :cat 'arch.sets :echo t
+                     :msg (format "arch-sets: skipping %s — unregistered backend for source %S"
+                                  (alist-get 'name entry) (alist-get 'source entry)))
           nil))))
 
 (defun arch-sets--group-by-backend (entries)

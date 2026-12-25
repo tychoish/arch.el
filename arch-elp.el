@@ -27,6 +27,7 @@
 (require 'transient)
 (require 'annotated-completing-read)
 (require 'dashux)
+(require 'logx)
 (require 'arch)
 (require 'arch-elp-bootstrap)
 (require 'arch-elp-setup)
@@ -55,8 +56,9 @@ internally via `package--archives-initialize'."
   (unless package-archive-contents
     (condition-case err
         (package-refresh-contents)
-      (error (message "arch-elp: could not refresh archive contents: %s"
-                      (error-message-string err))))))
+      (error (logx-warn :cat 'arch.elp :echo t
+                        :msg (format "arch-elp: could not refresh archive contents: %s"
+                                     (error-message-string err)))))))
 
 (defun arch-elp--installed-desc (name)
   "Return the active installed `package-desc' for NAME, or nil."
@@ -251,7 +253,7 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
   (interactive)
   (setq arch-elp--list-wide (not arch-elp--list-wide))
   (arch-elp-list-refresh)
-  (message "arch-elp: %s" (if arch-elp--list-wide "showing all packages" "showing installed only")))
+  (logx-echo "arch-elp: %s" (if arch-elp--list-wide "showing all packages" "showing installed only")))
 
 (defun arch-elp-list-refresh ()
   "Refresh the arch-elp package list buffer from current package.el state."
@@ -277,10 +279,10 @@ Wide mode: w toggles all-packages view (installed-only vs installed+available).
 (defun arch-elp-list-refresh-contents ()
   "Refresh archive contents from configured archives, then rebuild the list."
   (interactive)
-  (message "arch-elp: refreshing archive contents...")
+  (logx-echo "arch-elp: refreshing archive contents...")
   (package-refresh-contents)
   (arch-elp-list-refresh)
-  (message "arch-elp: archive contents refreshed"))
+  (logx-info :cat 'arch.elp :echo t :msg "arch-elp: archive contents refreshed"))
 
 ;;; Dependency analysis & driver graph
 
@@ -367,8 +369,8 @@ dependency summary in the echo area (or show info with prefix argument)."
                       :zero-dependencies-p (null deps)
                       :zero-dependents-p (null dependents))))
           (when (called-interactively-p 'interactive)
-            (message "%s: %d dependencies, %d dependents, %d deps-of-dependents"
-                     sym (length deps) (length dependents) (length deps-of-deps)))
+            (logx-echo "%s: %d dependencies, %d dependents, %d deps-of-dependents"
+                       sym (length deps) (length dependents) (length deps-of-deps)))
           result)
       (if (called-interactively-p 'interactive)
           (let ((choice (intern (arch-elp--select-package
@@ -544,7 +546,7 @@ If TARGET-PKG is nil, prompt with ACR."
          (graph (arch-elp-depgraph))
          (deps-of-deps (arch-depgraph-deps-of-dependents graph sym)))
     (if (null deps-of-deps)
-        (message "arch-elp: no dependencies of dependents found for %s" sym)
+        (logx-echo "arch-elp: no dependencies of dependents found for %s" sym)
       (let* ((dependents (arch-depgraph-dependents graph sym))
              (table
               (mapcar
@@ -596,7 +598,7 @@ the resulting setup plan immediately."
       (let ((sym (intern name)))
         (package-install sym)
         (arch-elp--notify-setup sym 'installed)
-        (message "arch-elp: installed %s" name)))))
+        (logx-info :cat 'arch.elp :echo t :msg (format "arch-elp: installed %s" name))))))
 
 (defun arch-elp-list-install ()
   "Install the package at point via `package-install'."
@@ -608,7 +610,7 @@ the resulting setup plan immediately."
     (package-install name)
     (arch-elp--notify-setup name 'installed)
     (arch-elp-list-refresh)
-    (message "arch-elp: installed %s" name)))
+    (logx-info :cat 'arch.elp :echo t :msg (format "arch-elp: installed %s" name))))
 
 (defun arch-elp-list-remove ()
   "Remove the installed package at point via `package-delete'."
@@ -621,7 +623,7 @@ the resulting setup plan immediately."
       (package-delete desc)
       (arch-elp--notify-setup name 'removed)
       (arch-elp-list-refresh)
-      (message "arch-elp: removed %s" name))))
+      (logx-info :cat 'arch.elp :echo t :msg (format "arch-elp: removed %s" name)))))
 
 (defun arch-elp-list-upgrade ()
   "Upgrade the package at point via `package-upgrade'."
@@ -633,7 +635,7 @@ the resulting setup plan immediately."
     (package-upgrade name)
     (arch-elp--notify-setup name 'upgraded)
     (arch-elp-list-refresh)
-    (message "arch-elp: upgraded %s" name)))
+    (logx-info :cat 'arch.elp :echo t :msg (format "arch-elp: upgraded %s" name))))
 
 ;;;###autoload
 (defun arch-elp-list-upgrade-all ()
@@ -643,7 +645,7 @@ the resulting setup plan immediately."
   (let ((upgradeable (seq-filter #'arch-elp--upgradeable-p (map-keys package-alist)))
         (list-buf (and (derived-mode-p 'arch-elp-list-mode) (current-buffer))))
     (if (null upgradeable)
-        (message "arch-elp: all installed packages are up to date")
+        (logx-echo "arch-elp: all installed packages are up to date")
       (when (yes-or-no-p (format "Upgrade %d elisp package(s)? " (length upgradeable)))
         (arch-elp--upgrade-run
          upgradeable nil (and noninteractive t) nil
@@ -673,8 +675,9 @@ the resulting setup plan immediately."
   (setq package-quickstart (not (bound-and-true-p package-quickstart)))
   (when package-quickstart
     (arch-elp-refresh-package-quickstart t))
-  (message "arch-elp: package-quickstart %s"
-           (if package-quickstart "enabled" "disabled")))
+  (logx-info :cat 'arch.elp :echo t
+             :msg (format "arch-elp: package-quickstart %s"
+                          (if package-quickstart "enabled" "disabled"))))
 
 ;;; Package info view
 
@@ -730,7 +733,8 @@ the resulting setup plan immediately."
     (arch-elp--notify-setup arch-elp--info-package 'installed)
     (arch-depgraph-clear 'elpa)
     (arch-elp-show-info arch-elp--info-package)
-    (message "arch-elp: installed %s" arch-elp--info-package)))
+    (logx-info :cat 'arch.elp :echo t
+               :msg (format "arch-elp: installed %s" arch-elp--info-package))))
 
 (defun arch-elp-info-remove ()
   "Remove the current package via `package-delete'."
@@ -742,7 +746,8 @@ the resulting setup plan immediately."
           (arch-elp--notify-setup arch-elp--info-package 'removed)
           (arch-depgraph-clear 'elpa)
           (arch-elp-show-info arch-elp--info-package)
-          (message "arch-elp: removed %s" arch-elp--info-package))
+          (logx-info :cat 'arch.elp :echo t
+                     :msg (format "arch-elp: removed %s" arch-elp--info-package)))
       (user-error "%s is not installed" arch-elp--info-package))))
 
 (defun arch-elp-info-upgrade ()
@@ -755,7 +760,8 @@ the resulting setup plan immediately."
           (arch-elp--notify-setup arch-elp--info-package 'upgraded)
           (arch-depgraph-clear 'elpa)
           (arch-elp-show-info arch-elp--info-package)
-          (message "arch-elp: upgraded %s" arch-elp--info-package))
+          (logx-info :cat 'arch.elp :echo t
+                     :msg (format "arch-elp: upgraded %s" arch-elp--info-package)))
       (user-error "%s has no available upgrade" arch-elp--info-package))))
 
 (transient-define-prefix arch-elp-info-menu ()

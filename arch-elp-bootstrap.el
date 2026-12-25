@@ -20,6 +20,7 @@
 (require 'package)
 (require 'seq)
 (require 'subr-x)
+(require 'logx)
 (require 'annotated-completing-read)
 (require 'hitl-plan)
 (require 'hitl-plan-ui)
@@ -179,8 +180,8 @@ Functions take no arguments."
   "Toggle forced reinstallation for subsequent upgrade operations."
   (interactive)
   (setq arch-elp-reinstall-mode (not arch-elp-reinstall-mode))
-  (message "arch-elp reinstall mode %s"
-           (if arch-elp-reinstall-mode "enabled" "disabled")))
+  (logx-echo "arch-elp reinstall mode %s"
+             (if arch-elp-reinstall-mode "enabled" "disabled")))
 
 (defun arch-elp--run-package-updated-hooks (pkg status res)
   "Run hooks signalling that PKG was installed or upgraded.
@@ -449,7 +450,7 @@ versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
         (delete-all no-prompt))
     (if (null stale-entries)
         (progn
-          (message "[arch-elp] No stale package versions found in %s" package-user-dir)
+          (logx-echo "[arch-elp] No stale package versions found in %s" package-user-dir)
           0)
       (catch 'cancel
         (dolist (item stale-entries)
@@ -478,11 +479,13 @@ versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
               (delete-directory full-dir t)
               (seq-do #'delete-file associated)
               (cl-incf deleted-count)
-              (message "[arch-elp] Deleted stale package %s" dir-name)))))
+              (logx-info :cat 'arch.bootstrap
+                         :msg (format "[arch-elp] Deleted stale package %s" dir-name))))))
       (when (> deleted-count 0)
         (arch-elp-schedule-quickstart-refresh))
-      (message "[arch-elp] Finished cleaning: deleted %d stale package version(s)"
-               deleted-count)
+      (logx-info :cat 'arch.bootstrap :echo t
+                 :msg (format "[arch-elp] Finished cleaning: deleted %d stale package version(s)"
+                              deleted-count))
       deleted-count)))
 
 ;;; Load-Path Sync & Reactivation
@@ -579,9 +582,10 @@ Reload failures are warned and do not prevent other packages from loading."
         (error (push (cons item (error-message-string err)) failures))))
     (setq failures (nreverse failures))
     (if failures
-        (display-warning 'arch-elp-bootstrap
-                         (format "Package reload failures: %S" failures))
-      (message "Reactivated packages and reloaded %d files" count))
+        (logx-warn :cat 'arch.bootstrap :echo t
+                   :msg (format "Package reload failures: %S" failures))
+      (logx-info :cat 'arch.bootstrap :echo t
+                 :msg (format "Reactivated packages and reloaded %d files" count)))
     failures))
 
 ;;; Quickstart Management & Optimization
@@ -723,9 +727,10 @@ Returns non-nil when quickstart was refreshed."
   (interactive "P")
   (setq arch-elp--quickstart-refresh-timer nil)
   (when (or force (arch-elp-package-quickstart-stale-p))
-    (message "[arch-elp] %s; refreshing package quickstart"
-             (if force "Package changes detected or refresh requested"
-               "Package quickstart is stale"))
+    (logx-info :cat 'arch.bootstrap
+               :msg (format "[arch-elp] %s; refreshing package quickstart"
+                            (if force "Package changes detected or refresh requested"
+                              "Package quickstart is stale")))
     (require 'package)
     (arch-elp--ensure-quickstart-advice)
     (arch-elp-sync-package-load-paths)
@@ -775,8 +780,9 @@ Each is called with (ERR REFRESHED).")
     (condition-case err
         (apply callback args)
       ((error quit)
-       (message "[arch-elp] Refresh callback failed: %s"
-                (error-message-string err))))))
+       (logx-error :cat 'arch.bootstrap
+                   :msg (format "[arch-elp] Refresh callback failed: %s"
+                                (error-message-string err)))))))
 
 (defun arch-elp--quickstart-sentinel (process _event)
   "Finish an asynchronous quickstart refresh when PROCESS exits."
@@ -793,12 +799,15 @@ Each is called with (ERR REFRESHED).")
             (condition-case compile-error
                 (arch-elp--native-compile-quickstart)
               (error
-               (message "[arch-elp] Quickstart compilation failed: %s"
-                        (error-message-string compile-error))))
-            (message "[arch-elp] package quickstart refreshed"))
+               (logx-error :cat 'arch.bootstrap
+                           :msg (format "[arch-elp] Quickstart compilation failed: %s"
+                                        (error-message-string compile-error)))))
+            (logx-info :cat 'arch.bootstrap
+                       :msg "[arch-elp] package quickstart refreshed"))
         (setq err (format "package quickstart refresh failed (see %s)"
                           (buffer-name (process-buffer process))))
-        (message "[arch-elp] %s" err))
+        (logx-error :cat 'arch.bootstrap
+                    :msg (format "[arch-elp] %s" err)))
       (arch-elp--notify-refresh-callbacks callbacks err ok))))
 
 ;;;###autoload
@@ -817,7 +826,8 @@ subprocess, the already-running one, or nil when nothing was started."
     (require 'package)
     (arch-elp-sync-package-load-paths)
     (when callback (push callback arch-elp--quickstart-callbacks))
-    (message "[arch-elp] refreshing package quickstart in the background")
+    (logx-debug :cat 'arch.bootstrap
+                :msg "[arch-elp] refreshing package quickstart in the background")
     (condition-case err
         (setq arch-elp--quickstart-process
               (make-process :name "arch-elp-quickstart"
@@ -1124,7 +1134,8 @@ package-updated hooks.  Returns a result plist with `:desc'."
      stream)
     (arch-elp--reload-previously-loaded desc)
     (when notify
-      (message "[arch-elp] Installed %s (%s)" pkg-name (or new-ver ""))
+      (logx-info :cat 'arch.bootstrap
+                 :msg (format "[arch-elp] Installed %s (%s)" pkg-name (or new-ver "")))
       (arch-elp--run-package-updated-hooks
        pkg-sym (if prev-ver 'upgraded 'installed) res))
     res))
@@ -1142,8 +1153,8 @@ or `:error' on failure."
          (prev-ver (and prev-desc (package-version-join (package-desc-version prev-desc)))))
     (if (null recipe)
         (progn
-          (display-warning 'arch-elp-bootstrap
-                           (format "Skipping %s: no recipe found in repository" pkg-name))
+          (logx-warn :cat 'arch.bootstrap :echo t
+                     :msg (format "Skipping %s: no recipe found in repository" pkg-name))
           (list :status :failed :pkg pkg-sym :error "No recipe found in repository"))
       (let* ((temp-dir (make-temp-file "arch-elp-repo-" t))
              (build-dir (expand-file-name "build" temp-dir))
@@ -1156,16 +1167,14 @@ or `:error' on failure."
                       (let ((err-msg (or (and (boundp 'elpaish--last-build-error)
                                               elpaish--last-build-error)
                                          "Build produced no artifact")))
-                        (display-warning 'arch-elp-bootstrap
-                                         (format "Failed to build %s: %s" pkg-name err-msg)
-                                         :error)
+                        (logx-error :cat 'arch.bootstrap :echo t
+                                    :msg (format "Failed to build %s: %s" pkg-name err-msg))
                         (list :status :failed :pkg pkg-sym :error err-msg))
                     (arch-elp--install-built-artifact
                      pkg-sym artifact recipe prev-ver clean-hash effective-stream t)))
               (error
-               (display-warning 'arch-elp-bootstrap
-                                (format "Failed %s: %s" pkg-name (error-message-string err))
-                                :error)
+               (logx-error :cat 'arch.bootstrap :echo t
+                           :msg (format "Failed %s: %s" pkg-name (error-message-string err)))
                (list :status :failed :pkg pkg-sym :error (error-message-string err))))
           (when (file-directory-p temp-dir)
             (delete-directory temp-dir t)))))))
@@ -1282,20 +1291,23 @@ When REFRESH is non-nil, refresh package archives first."
   "Emit concise progress message for RES of PKG at IDX of TOTAL."
   (pcase (plist-get res :status)
     (:installed
-     (message "[arch-elp] [%d/%d] Installed %s (activated)" idx total pkg))
+     (logx-info :cat 'arch.bootstrap
+                :msg (format "[arch-elp] [%d/%d] Installed %s (activated)" idx total pkg)))
     (:upgraded
      (if (and (plist-get res :from) (plist-get res :to))
-         (message "[arch-elp] [%d/%d] Upgraded %s from %s to %s (reloaded)"
-                  idx total pkg (plist-get res :from) (plist-get res :to))
-       (message "[arch-elp] [%d/%d] Upgraded %s (reloaded)" idx total pkg)))
+         (logx-info :cat 'arch.bootstrap
+                    :msg (format "[arch-elp] [%d/%d] Upgraded %s from %s to %s (reloaded)"
+                                 idx total pkg (plist-get res :from) (plist-get res :to)))
+       (logx-info :cat 'arch.bootstrap
+                  :msg (format "[arch-elp] [%d/%d] Upgraded %s (reloaded)" idx total pkg))))
     (:failed
-     (display-warning 'arch-elp-bootstrap
-                      (format "[%d/%d] Failed %s: %s"
-                              idx total pkg (plist-get res :error))
-                      :error))
+     (logx-error :cat 'arch.bootstrap :echo t
+                 :msg (format "[%d/%d] Failed %s: %s"
+                              idx total pkg (plist-get res :error))))
     (_
      (when arch-elp-verbose
-       (message "[arch-elp] [%d/%d] %s is up to date" idx total pkg)))))
+       (logx-debug :cat 'arch.bootstrap
+                   :msg (format "[arch-elp] [%d/%d] %s is up to date" idx total pkg))))))
 
 (defun arch-elp--report-summary (res-list action &optional stats)
   "Display summary message for RES-LIST, ACTION, and optional timing STATS."
@@ -1349,17 +1361,19 @@ When REFRESH is non-nil, refresh package archives first."
               parts))
       (cond
        ((and (null upgraded) (null installed) (null failed))
-        (message "[arch-elp] %s complete: all %d package(s) up to date.%s"
-                 op-label up-to-date timing-suffix))
+        (logx-info :cat 'arch.bootstrap :echo t
+                   :msg (format "[arch-elp] %s complete: all %d package(s) up to date.%s"
+                                op-label up-to-date timing-suffix)))
        (failed
-        (display-warning 'arch-elp-bootstrap
-                         (format "%s complete: %s.%s"
-                                 op-label
-                                 (string-join (nreverse parts) ", ")
-                                 timing-suffix)))
+        (logx-warn :cat 'arch.bootstrap :echo t
+                   :msg (format "%s complete: %s.%s"
+                                op-label
+                                (string-join (nreverse parts) ", ")
+                                timing-suffix)))
        (t
-        (message "[arch-elp] %s complete: %s.%s"
-                 op-label (string-join (nreverse parts) ", ") timing-suffix))))))
+        (logx-info :cat 'arch.bootstrap :echo t
+                   :msg (format "[arch-elp] %s complete: %s.%s"
+                                op-label (string-join (nreverse parts) ", ") timing-suffix)))))))
 
 ;;; Cooperative Sync & Background Batch Runners
 
@@ -1430,7 +1444,8 @@ message string on failure.  Reuses an in-flight refresh process."
   (unless (bound-and-true-p package-archive-contents)
     (package-initialize))
   (when (or refresh (eq action 'upgrade) (null package-archive-contents))
-    (message "[arch-elp] Refreshing package archive contents...")
+    (logx-debug :cat 'arch.bootstrap
+                :msg "[arch-elp] Refreshing package archive contents...")
     (package-refresh-contents)))
 
 (cl-defun arch-elp--do-packages (pkgs &key (action 'upgrade) refresh)
@@ -1514,9 +1529,10 @@ when complete and returns a cancellation handle function."
                       target-pkgs
                       :pool-size pool-size
                       :async t)))
-        (message "[arch-elp] %s %d package(s) asynchronously via sprite pool..."
-                 (if (eq action 'install) "Installing" "Bootstrapping")
-                 (length target-pkgs))
+        (logx-info :cat 'arch.bootstrap :echo t
+                   :msg (format "[arch-elp] %s %d package(s) asynchronously via sprite pool..."
+                                (if (eq action 'install) "Installing" "Bootstrapping")
+                                (length target-pkgs)))
         (sprite-future-then
          future
          (lambda (res-list)
@@ -1546,9 +1562,10 @@ when complete and returns a cancellation handle function."
                 (setq arch-elp--active-cancel-handle nil)))
              (start-stepping
               (lambda ()
-                (message "[arch-elp] %s %d package(s) asynchronously..."
-                         (if (eq action 'install) "Installing" "Bootstrapping")
-                         total)
+                (logx-info :cat 'arch.bootstrap :echo t
+                           :msg (format "[arch-elp] %s %d package(s) asynchronously..."
+                                        (if (eq action 'install) "Installing" "Bootstrapping")
+                                        total))
                 (setq arch-elp--active-cancel-handle cancel-fn)
                 (setq timer (run-at-time 0 nil step-fn)))))
         (setq step-fn
@@ -1570,7 +1587,8 @@ when complete and returns a cancellation handle function."
                       (when callback (funcall callback final-res)))))))
         (if (or refresh (null package-archive-contents))
             (progn
-              (message "[arch-elp] Refreshing package archive contents asynchronously...")
+              (logx-debug :cat 'arch.bootstrap
+                          :msg "[arch-elp] Refreshing package archive contents asynchronously...")
               (setq arch-elp--active-cancel-handle cancel-fn)
               (arch-elp-refresh-archives-async
                (lambda (err)
@@ -1578,7 +1596,8 @@ when complete and returns a cancellation handle function."
                    (if err
                        (progn
                          (setq arch-elp--active-cancel-handle nil)
-                         (message "[arch-elp] Archive refresh failed: %s" err)
+                         (logx-error :cat 'arch.bootstrap :echo t
+                                     :msg (format "[arch-elp] Archive refresh failed: %s" err))
                          (when callback
                            (funcall callback (list (list :status :failed :error err)))))
                      (funcall start-stepping))))))
@@ -2409,8 +2428,8 @@ the background without displaying `*Arch ELPA Progress*'."
         (cond
          ((and (null missing) (not force-refresh))
           (when interactive-p
-            (message "[arch-elp] All %d package(s) are already installed."
-                     (length catalog)))
+            (logx-echo "[arch-elp] All %d package(s) are already installed."
+                       (length catalog)))
           (when callback (funcall callback nil))
           nil)
          (is-async
@@ -2482,7 +2501,8 @@ ARGS accepts package symbols, lists, and keyword options (`:group',
            (is-sync (or sync (eq async nil))))
       (if (null target-pkgs)
           (progn
-            (message "[arch-elp] No packages configured in `arch-elp-upgrade-packages-list' to upgrade.")
+            (logx-warn :cat 'arch.bootstrap :echo t
+                       :msg "[arch-elp] No packages configured in `arch-elp-upgrade-packages-list' to upgrade.")
             (when callback (funcall callback nil))
             nil)
         (arch-elp--upgrade-run
@@ -2577,9 +2597,9 @@ CONFIRM, CLEANUP, CALLBACK, WORKERS, and FORCE control execution."
          (is-sync (cond (sync t) (async nil) (t (and noninteractive t)))))
     (if (null target-pkgs)
         (progn
-          (display-warning 'arch-elp-bootstrap
-                           (format "No repository package recipes found matching scope '%s'."
-                                   scope-sym))
+          (logx-warn :cat 'arch.bootstrap :echo t
+                     :msg (format "No repository package recipes found matching scope '%s'."
+                                  scope-sym))
           (when callback (funcall callback nil))
           nil)
       (when (and (not is-sync) arch-elp--active-cancel-handle)
@@ -2750,14 +2770,16 @@ local directory (or updated recipe copy) to avoid cloning."
       (if idx
           (let ((copy (copy-elpaish-recipe repository)))
             (aset copy idx local)
-            (message "arch-elp: using local checkout %s for %s" local target)
+            (logx-info :cat 'arch.bootstrap
+                       :msg (format "arch-elp: using local checkout %s for %s" local target))
             copy)
         repository)))
    ((arch-elp--remote-url-string-p repository)
     (if-let* ((local (arch-elp--find-local-checkout
                       repository (plist-get options :name))))
         (progn
-          (message "arch-elp: using local checkout %s for %s" local repository)
+          (logx-info :cat 'arch.bootstrap
+                     :msg (format "arch-elp: using local checkout %s for %s" local repository))
           local)
       repository))
    (t repository)))
@@ -2891,8 +2913,9 @@ STREAM defaults to `snapshot' (or `elpaish-release-mode')."
       (arch-elp--install-built-artifact
        pkg-sym dest-file recipe nil clean-hash effective-stream nil)
       (arch-elp-schedule-quickstart-refresh)
-      (message "[arch-elp] Successfully rebuilt and reinstalled %s from %s"
-               pkg-name repo-dir)
+      (logx-info :cat 'arch.bootstrap :echo t
+                 :msg (format "[arch-elp] Successfully rebuilt and reinstalled %s from %s"
+                              pkg-name repo-dir))
       dest-file)))
 
 ;;; Programmatic Ops Entrypoint
@@ -2956,7 +2979,8 @@ POOL-SIZE workers and returns immediately without calling synchronous
                 (arch-elp-refresh-archives-async
                  (lambda (err)
                    (if err
-                       (message "[arch-elp] Async upgrade aborted: %s" err)
+                       (logx-error :cat 'arch.bootstrap :echo t
+                                   :msg (format "[arch-elp] Async upgrade aborted: %s" err))
                      (funcall dispatch (funcall select-targets)))))
                 (list :status "started"
                       :refreshing t
