@@ -370,58 +370,74 @@ Asserts that the handler returns before invoking its completion callback."
           (should-not result))))))
 
 
-(ert-deftest arch-mcp-test-worker-cleanup-on-failure-and-cancel ()
-  (dolist (ending '(launch-error read-error timeout cancel))
-    (let* ((temporary-file-directory (make-temp-file "arch-worker-test-" t))
-           (default-directory temporary-file-directory)
-           (backend (arch-backend--make :name "test" :worker-feature 'test))
-           (process-live t)
-           (worker-buffer nil)
-           (sentinel nil)
-           (timer-call nil)
-           (canceller nil)
-           (completion nil))
-      (unwind-protect
-          (cl-letf (((symbol-function 'make-process)
-                     (lambda (&rest args)
-                       (setq worker-buffer (plist-get args :buffer))
-                       (setq sentinel (plist-get args :sentinel))
-                       (if (eq ending 'launch-error)
-                           (error "worker launch failed")
-                         'worker)))
-                    ((symbol-function 'process-live-p)
-                     (lambda (p) (and (eq p 'worker) process-live)))
-                    ((symbol-function 'delete-process)
-                     (lambda (_) (setq process-live nil)))
-                    ((symbol-function 'process-status) (lambda (_) 'exit))
-                    ((symbol-function 'process-exit-status) (lambda (_) 0))
-                    ((symbol-function 'mcpkit-on-cancel)
-                     (lambda (fn) (setq canceller fn)))
-                    ((symbol-function 'run-at-time)
-                     (lambda (_time _repeat fn &rest args)
-                       (setq timer-call (lambda () (apply fn args)))
-                       nil)))
-            (arch-mcp--query-worker
-             backend nil 'info '("pkg")
-             (lambda (&rest outcome) (push outcome completion)))
-            (pcase ending
-              ('launch-error (funcall timer-call))
-              ('read-error
-               (setq process-live nil)
-               (funcall sentinel 'worker "finished"))
-              ('timeout (funcall timer-call))
-              ('cancel (funcall canceller)))
-            (unless (eq ending 'launch-error)
-              (should-not process-live)
-              (funcall sentinel 'worker "duplicate notification"))
-            (should-not (buffer-live-p worker-buffer))
-            (should-not (directory-files temporary-file-directory nil "^arch-mcp-worker-"))
-            (if (eq ending 'cancel)
-                (should-not completion)
-              (should (= 1 (length completion)))
-              (should (stringp (caar completion)))
-              (should-not (cadar completion))))
-        (delete-directory temporary-file-directory t)))))
+(ert-deftest arch-mcp-test-worker-outcomes-and-cancel ()
+  "Worker outcomes map to DONE; setup errors defer; cancel stays silent."
+  (dolist (ending '(ok timeout child-error spawn-error setup-error cancel))
+    (let ((backend (arch-backend--make :name "test" :worker-feature 'test))
+          (completion nil)
+          (callback nil)
+          (options nil)
+          (canceller nil)
+          (cancelled nil)
+          (deferred nil))
+      (cl-letf (((symbol-function 'sprite-worker-run-async)
+                 (lambda (form cb &rest opts)
+                   (setq callback cb options (cons form opts))
+                   (when (eq ending 'setup-error)
+                     (error "invalid worker option"))
+                   'job))
+                ((symbol-function 'sprite-worker-cancel)
+                 (lambda (job) (push job cancelled)))
+                ((symbol-function 'mcpkit-on-cancel)
+                 (lambda (fn) (setq canceller fn)))
+                ((symbol-function 'run-at-time)
+                 (lambda (_time _repeat fn &rest args)
+                   (push (lambda () (apply fn args)) deferred) nil)))
+        (arch-mcp--query-worker
+         backend "host" 'info '("pkg")
+         (lambda (&rest outcome) (push outcome completion)))
+        (pcase ending
+          ('ok (funcall callback '(:status ok :value (:v 1))))
+          ('timeout (funcall callback '(:status timeout :kind timeout)))
+          ('child-error
+           (funcall callback '(:status error :kind child-error :error "bad")))
+          ('spawn-error
+           (funcall callback
+                    '(:status error :kind spawn-error :error "no spawn")))
+          ('cancel (funcall canceller)))
+        (should-not (and (eq ending 'setup-error) completion))
+        (mapc #'funcall deferred)
+        (pcase ending
+          ('ok (should (equal completion '((nil (:v 1))))))
+          ('timeout
+           (should (equal completion
+                          '(("Backend test query timed out" nil)))))
+          ('child-error (should (equal completion '(("bad" nil)))))
+          ('spawn-error (should (equal completion '(("no spawn" nil)))))
+          ('setup-error
+           (should (equal completion '(("invalid worker option" nil)))))
+          ('cancel
+           (should-not completion)
+           (should (equal cancelled '(job)))))))))
+
+(ert-deftest arch-mcp-test-worker-forwards-options ()
+  "The worker call forwards host, input, load path and a timeout."
+  (let ((backend (arch-backend--make :name "test" :worker-feature 'test))
+        (options nil))
+    (cl-letf (((symbol-function 'sprite-worker-run-async)
+               (lambda (_form _cb &rest opts) (setq options opts) 'job))
+              ((symbol-function 'mcpkit-on-cancel) #'ignore))
+      (should (eq 'job (arch-mcp--query-worker
+                        backend "/ssh:h:/" 'list '("all" nil 5) #'ignore)))
+      (should (equal '(arch-host . "/ssh:h:/")
+                     (car (plist-get options :bindings))))
+      (should (equal '(arch-mcp test) (plist-get options :require)))
+      (should (equal '(:name "test" :operation list :args ("all" nil 5))
+                     (plist-get options :input)))
+      (should (plist-get options :replace-load-path))
+      (should (= 60 (plist-get options :timeout)))
+      (should (seq-every-p #'file-name-absolute-p
+                           (plist-get options :load-path))))))
 
 (ert-deftest arch-mcp-test-os-list-consumer-error-delivers-once ()
   (dolist (name '("pacman" "apt"))
@@ -438,6 +454,45 @@ Asserts that the handler returns before invoking its completion callback."
             (should-not err)
             (error "consumer failed")))))
       (should (= 1 calls)))))
+
+(ert-deftest arch-mcp-test-worker-consumer-error-delivers-once ()
+  "Consumer exception in `arch-mcp--query-worker' delivers exactly once."
+  (let ((backend (arch-backend--make :name "test" :worker-feature 'test))
+        (calls 0)
+        (callback nil))
+    (cl-letf (((symbol-function 'sprite-worker-run-async)
+               (lambda (_form cb &rest _) (setq callback cb) 'job))
+              ((symbol-function 'mcpkit-on-cancel) #'ignore))
+      (arch-mcp--query-worker
+       backend nil 'info '("pkg")
+       (lambda (err _res)
+         (setq calls (1+ calls))
+         (should (stringp err))
+         (error "consumer boom")))
+      (should-error (funcall callback '(:status error :error "x")))
+      (should (= 1 calls)))))
+
+(ert-deftest arch-mcp-test-worker-real-timeout-cleanup ()
+  "A real worker that exceeds the timeout cleans up and reports once."
+  (let* ((backend (arch-backend--make :name "test" :worker-feature 'ert))
+         (done nil)
+         (job nil))
+    (cl-letf (((symbol-function 'mcpkit-on-cancel) #'ignore)
+              ((symbol-function 'arch-mcp--worker-result)
+               (lambda (&rest _) nil)))
+      (let ((orig (symbol-function 'sprite-worker-run-async)))
+        (cl-letf (((symbol-function 'sprite-worker-run-async)
+                   (lambda (_form cb &rest opts)
+                     (setq job
+                           (apply orig '(sleep-for 30) cb
+                                  (plist-put (copy-sequence opts) :timeout
+                                             1))))))
+          (arch-mcp--query-worker backend nil 'info '("p")
+                                  (lambda (&rest r) (push r done)))
+          (with-timeout (15 (ignore))
+            (while (null done) (accept-process-output nil 0.1)))
+          (should (equal done '(("Backend test query timed out" nil))))
+          (should-not (sprite-worker-job-live-p job)))))))
 
 (provide 'test-arch-mcp)
 ;;; test-arch-mcp.el ends here

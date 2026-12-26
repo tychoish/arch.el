@@ -30,6 +30,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'mcpkit)
+(require 'sprite-worker)
 (require 'arch)
 (require 'arch-elp)
 (require 'arch-elp-bootstrap)
@@ -318,96 +319,48 @@ with an alist mapping KEY to (EXIT-CODE . STDOUT)."
          (list :package package :backend name
                :info (arch-mcp--normalize-info-plist info)))))))
 
-(defun arch-mcp--worker-main (output feature name host operation args)
-  "Initialize FEATURE and write NAME's query outcome to OUTPUT.
-Bind `arch-host' to HOST while handling OPERATION with ARGS."
-  (let* ((arch-host host)
-         (outcome
-          (condition-case err
-              (progn
-                (require feature)
-                (list nil (arch-mcp--worker-result name operation args)))
-            (error (list (error-message-string err) nil)))))
-    (with-temp-file output
-      (let ((print-length nil)
-            (print-level nil))
-        (prin1 outcome (current-buffer))))))
-
-(defun arch-mcp--worker-complete (process output)
-  "Read the query outcome at OUTPUT from worker PROCESS."
-  (if (zerop (process-exit-status process))
-      (with-temp-buffer
-        (insert-file-contents output)
-        (read (current-buffer)))
-    (let ((buffer (process-buffer process)))
-      (list (format "Backend worker exited with status %s: %s"
-                    (process-exit-status process)
-                    (with-current-buffer buffer (string-trim (buffer-string))))
-            nil))))
+(defun arch-mcp--worker-done (done name outcome)
+  "Map sprite worker OUTCOME for backend NAME to DONE with (ERR RESULT)."
+  (pcase (map-elt outcome :status)
+    ('ok (funcall done nil (map-elt outcome :value)))
+    ('timeout (funcall done (format "Backend %s query timed out" name) nil))
+    (_ (funcall done (or (map-elt outcome :error) "Backend worker failed")
+                nil))))
 
 (defun arch-mcp--query-worker (backend host operation args done)
   "Run BACKEND's OPERATION with ARGS on HOST in a fresh Emacs.
-Call DONE with (ERR RESULT) when the worker finishes or times out."
+Call DONE with (ERR RESULT) when the worker finishes or times out.
+Return the `sprite-worker-job', or nil when setup failed."
   (let ((feature (arch-backend-worker-feature backend))
         (name (arch-backend-name backend)))
     (if (not (and feature (symbolp feature)))
         (arch-mcp--defer-done
          done (format "Backend %s requires a loadable :worker-feature" name) nil)
-      (let* ((worker-load-path
-              (seq-map (lambda (dir) (expand-file-name (or dir default-directory)))
-                       load-path))
-             (default-directory temporary-file-directory)
-             (output nil)
-             (buffer nil)
-             (process nil)
-             (timer nil)
-             (finished nil)
-             (finish
-              (lambda (&optional outcome)
-                (unless finished
-                  (setq finished t)
-                  (when (timerp timer) (cancel-timer timer))
-                  (when (process-live-p process) (delete-process process))
-                  (when output (ignore-errors (delete-file output)))
-                  (when (buffer-live-p buffer) (kill-buffer buffer))
-                  (when outcome (apply done outcome))))))
-        (condition-case err
-            (let ((print-length nil)
-                  (print-level nil))
-              (setq output (make-temp-file "arch-mcp-worker-"))
-              (setq buffer (generate-new-buffer " *arch-mcp-worker*"))
-              (setq process
-                    (make-process
-                     :name "arch-mcp-worker"
-                     :buffer buffer
-                     :noquery t
-                     :connection-type 'pipe
-                     :command
-                     (list (expand-file-name invocation-name invocation-directory)
-                           "-Q" "--batch" "--eval"
-                           (prin1-to-string
-                            `(progn
-                               (setq load-path ',worker-load-path)
-                               (require 'arch-mcp)
-                               (arch-mcp--worker-main
-                                ,output ',feature ,name ,host ',operation ',args))))
-                     :sentinel
-                     (lambda (worker _event)
-                       (when (and (not finished)
-                                  (memq (process-status worker) '(exit signal)))
-                         (funcall finish
-                                  (condition-case read-error
-                                      (arch-mcp--worker-complete worker output)
-                                    (error
-                                     (list (error-message-string read-error) nil))))))))
-              (setq timer
-                    (run-at-time 60 nil finish
-                                 (list (format "Backend %s query timed out" name) nil)))
-              (mcpkit-on-cancel finish)
-              process)
-          (error
-           (funcall finish)
-           (arch-mcp--defer-done done (error-message-string err) nil)))))))
+      (condition-case err
+          (let ((job (sprite-worker-run-async
+                      '(arch-mcp--worker-result
+                        (plist-get input :name)
+                        (plist-get input :operation)
+                        (plist-get input :args))
+                      (lambda (outcome)
+                        (arch-mcp--worker-done done name outcome))
+                      :name "arch-mcp-worker"
+                      :directory temporary-file-directory
+                      :load-path (seq-map
+                                  (lambda (dir)
+                                    (expand-file-name (or dir default-directory)))
+                                  load-path)
+                      :replace-load-path t
+                      :require (list 'arch-mcp feature)
+                      :bindings (list (cons 'arch-host host))
+                      :input (list :name name :operation operation :args args)
+                      :timeout 60
+                      :catch-errors t)))
+            (mcpkit-on-cancel (lambda () (sprite-worker-cancel job)))
+            job)
+        (error
+         (arch-mcp--defer-done done (error-message-string err) nil)
+         nil)))))
 
 (defun arch-mcp--list-packages-async (backend host filter query limit done)
   "Query BACKEND on HOST asynchronously and deliver results to DONE."
