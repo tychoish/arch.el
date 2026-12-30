@@ -662,8 +662,8 @@ nil and every installed package was misreported as AUR."
 
 (defmacro arch-test--with-frame (frame-var &rest body)
   "Bind FRAME-VAR to the current frame, run BODY, then restore its window layout.
-Batch and daemon Emacs (no controlling terminal) can't `make-frame' a new one, so
-reuse the frame Emacs already created and restore its window configuration instead
+Batch and daemon Emacs (no controlling terminal) cannot call `make-frame',
+so reuse the existing frame and restore its window configuration instead
 of creating and deleting a fresh frame."
   (declare (indent 1))
   (let ((config (make-symbol "window-config")))
