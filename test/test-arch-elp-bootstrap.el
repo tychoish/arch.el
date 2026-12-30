@@ -806,5 +806,82 @@
       (should-not arch-elp--refresh-archives-callbacks)
       (should (equal calls '(("launch failed") ("launch failed" nil)))))))
 
+(ert-deftest arch-elp-bootstrap-test-upgrade-defers-quickstart-refresh ()
+  "Package operations defer `package--quickstart-maybe-refresh' until the end."
+  (let* ((tmp (make-temp-file "arch-elp-defer-qs-" t))
+         (qs-file (expand-file-name "package-quickstart.el" tmp))
+         (package-quickstart t)
+         (package-quickstart-file qs-file)
+         (package-archive-contents '((pkg-a) (pkg-b)))
+         (package-alist `((pkg-a ,(package-desc-create :name 'pkg-a :version '(1 0) :dir tmp))
+                          (pkg-b ,(package-desc-create :name 'pkg-b :version '(1 0) :dir tmp))))
+         (arch-elp-quickstart-rebuild-needed nil)
+         (arch-elp--defer-quickstart-refresh nil)
+         (arch-elp-bootstrap-finished-functions (list #'arch-elp--on-bootstrap-finished))
+         (maybe-calls 0)
+         (scheduled 0))
+    (unwind-protect
+        (progn
+          (with-temp-file qs-file (insert ";; keep\n"))
+          (cl-letf (((symbol-function 'package-initialize) #'ignore)
+                    ((symbol-function 'package-refresh-contents) #'ignore)
+                    ((symbol-function 'package-installed-p) (lambda (_) t))
+                    ((symbol-function 'package--quickstart-maybe-refresh)
+                     (lambda () (cl-incf maybe-calls)))
+                    ((symbol-function 'package-upgrade)
+                     (lambda (_pkg)
+                       (package--quickstart-maybe-refresh)
+                       (package--quickstart-maybe-refresh)))
+                    ((symbol-function 'arch-elp-schedule-quickstart-refresh)
+                     (lambda (&rest _) (cl-incf scheduled))))
+            ;; Standalone single-package call suppresses both internal calls and schedules once.
+            (let ((res (arch-elp--process-package 'pkg-a 'upgrade nil)))
+              (should (eq (plist-get res :status) :upgraded))
+              (should (= maybe-calls 0))
+              (should (= scheduled 1))
+              (should arch-elp-quickstart-rebuild-needed)
+              (should (file-exists-p qs-file)))
+            ;; Batch sync run suppresses per-package calls and schedules once at the end.
+            (setq maybe-calls 0
+                  scheduled 0
+                  arch-elp-quickstart-rebuild-needed nil)
+            (arch-elp--do-packages '(pkg-a pkg-b) :action 'upgrade :refresh nil)
+            (should (= maybe-calls 0))
+            (should (= scheduled 1))
+            (should arch-elp-quickstart-rebuild-needed)
+            (should (file-exists-p qs-file))))
+      (delete-directory tmp t))))
+
+(ert-deftest arch-elp-bootstrap-test-plan-op-quickstart-cleans-before-flush ()
+  "Final quickstart plan op removes stale packages before flushing once."
+  (let* ((events nil)
+         (hitl-plan-directory (make-temp-file "arch-elp-qs-order-" t))
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (arch-elp--plan-sessions (make-hash-table :test #'equal))
+         (arch-elp-bootstrap-finished-functions (list #'arch-elp--on-bootstrap-finished))
+         (arch-elp-quickstart-rebuild-needed t)
+         (plan (hitl-plan-create
+                :domain 'arch-elp
+                :description "order test"
+                :targets '((:kind quickstart))
+                :ops '(quickstart-refresh))))
+    (unwind-protect
+        (let ((session (arch-elp--plan-session plan)))
+          (arch-elp--plan-record-result session '(:status :upgraded :pkg pkg-a))
+          (cl-letf (((symbol-function 'arch-elp-clean-stale-packages)
+                     (lambda (&rest _)
+                       (push (list 'clean arch-elp--defer-quickstart-refresh) events)
+                       1))
+                    ((symbol-function 'arch-elp-flush-package-quickstart)
+                     (lambda (&rest _)
+                       (push (list 'flush arch-elp--defer-quickstart-refresh) events)
+                       t))
+                    ((symbol-function 'arch-elp-schedule-quickstart-refresh)
+                     (lambda (&rest _) (push 'schedule events))))
+            (let ((hitl-plan-current-plan plan))
+              (should (arch-elp--plan-op-quickstart))))
+          (should (equal (nreverse events) '((clean t) (flush nil)))))
+      (delete-directory hitl-plan-directory t))))
+
 (provide 'test-arch-elp-bootstrap)
 ;;; test-arch-elp-bootstrap.el ends here

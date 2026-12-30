@@ -175,6 +175,33 @@ Functions take no arguments."
 (defvar arch-elp-quickstart-rebuild-needed nil
   "Non-nil when a quickstart load failure requires a forced rebuild.")
 
+(defvar arch-elp--defer-quickstart-refresh nil
+  "Non-nil while a batch package operation defers quickstart rebuilds.")
+
+(defmacro arch-elp--with-deferred-quickstart (&rest body)
+  "Evaluate BODY while deferring `package--quickstart-maybe-refresh'.
+When `package-quickstart' is non-nil, record that a rebuild is needed
+instead of regenerating `package-quickstart-file' inside each package
+operation.  When `arch-elp--defer-quickstart-refresh' is nil, schedule
+one refresh after BODY finishes."
+  (declare (indent 0) (debug t))
+  (let ((skipped (make-symbol "skipped"))
+        (orig (make-symbol "orig")))
+    `(let ((,skipped nil)
+           (,orig (and (fboundp 'package--quickstart-maybe-refresh)
+                       (symbol-function 'package--quickstart-maybe-refresh))))
+       (unwind-protect
+           (cl-letf (((symbol-function 'package--quickstart-maybe-refresh)
+                      (lambda ()
+                        (if (bound-and-true-p package-quickstart)
+                            (setq ,skipped t
+                                  arch-elp-quickstart-rebuild-needed t)
+                          (when ,orig
+                            (funcall ,orig))))))
+             ,@body)
+         (when (and ,skipped (not arch-elp--defer-quickstart-refresh))
+           (arch-elp-schedule-quickstart-refresh))))))
+
 (defconst arch-elp--commit-marker-file ".elpaish-commit"
   "Filename inside an installed package directory caching build commit info.")
 
@@ -484,7 +511,8 @@ versions unless NO-PROMPT is non-nil.  Returns count of deleted versions."
               (cl-incf deleted-count)
               (logx-info :cat 'arch.bootstrap
                          :msg (format "[arch-elp] Deleted stale package %s" dir-name))))))
-      (when (> deleted-count 0)
+      (when (and (> deleted-count 0)
+                 (not arch-elp--defer-quickstart-refresh))
         (arch-elp-schedule-quickstart-refresh))
       (logx-info :cat 'arch.bootstrap :echo t
                  :msg (format "[arch-elp] Finished cleaning: deleted %d stale package version(s)"
@@ -1117,7 +1145,8 @@ package-updated hooks.  Returns a result plist with `:desc'."
   (arch-elp--verify-artifact artifact recipe)
   (let* ((pkg-sym (if (symbolp pkg) pkg (intern (format "%s" pkg))))
          (pkg-name (symbol-name pkg-sym))
-         (built-desc (package-install-file artifact))
+         (built-desc (arch-elp--with-deferred-quickstart
+                       (package-install-file artifact)))
          (desc (or (seq-find (lambda (candidate)
                                (equal (package-desc-version candidate)
                                       (package-desc-version built-desc)))
@@ -1210,76 +1239,77 @@ When REFRESH is non-nil, refresh package archives first."
             (let ((res (list :status :installed :pkg pkg)))
               (arch-elp--run-package-updated-hooks pkg 'installed res)
               res))))
-    (condition-case err
-        (pcase act
-          ('reinstall
-           (unless (assq pkg package-archive-contents)
-             (user-error "Package `%s' is not available in any configured archive" pkg))
-           (let* ((prev-desc (cadr (assq pkg package-alist)))
-                  (prev-ver (and prev-desc
-                                 (package-version-join (package-desc-version prev-desc)))))
-             (if (and prev-desc (fboundp 'package-reinstall))
-                 (package-reinstall pkg)
-               (package-install pkg))
-             (let* ((new-desc (cadr (assq pkg package-alist)))
-                    (new-ver (and new-desc
-                                  (package-version-join (package-desc-version new-desc))))
-                    (res (list :status :upgraded :pkg pkg :from prev-ver :to new-ver)))
-               (funcall finalize-desc new-desc t)
-               (arch-elp--run-package-updated-hooks pkg 'upgraded res)
-               res)))
-          ('install
-           (if (package-installed-p pkg)
-               (list :status :already-installed :pkg pkg)
-             (funcall install-fresh)))
-          (_
-           (cond
-            ((not (package-installed-p pkg))
-             (funcall install-fresh))
-            ((and arch-commit
-                  (arch-elp--commit-matches-p pkg arch-commit))
-             (list :status :up-to-date :pkg pkg))
-            ((fboundp 'package-upgrade)
-             (let* ((installed-desc (cadr (assq pkg package-alist)))
-                    (inst-ver (and installed-desc (package-desc-version installed-desc))))
-               (condition-case sub-err
-                   (progn
-                     (package-upgrade pkg)
-                     (let* ((new-desc (cadr (assq pkg package-alist)))
-                            (new-ver (and new-desc (package-desc-version new-desc)))
-                            (from-str (and inst-ver (package-version-join inst-ver)))
-                            (to-str (and new-ver (package-version-join new-ver)))
-                            (res (list :status :upgraded :pkg pkg :from from-str :to to-str)))
-                       (funcall finalize-desc new-desc nil)
-                       (arch-elp--run-package-updated-hooks pkg 'upgraded res)
-                       res))
-                 (user-error
-                  (let ((arch-desc (cadr (assq pkg package-archive-contents))))
-                    (if (and arch-desc
-                             (or (null inst-ver)
-                                 (not (version-list-< inst-ver
-                                                      (package-desc-version arch-desc)))))
-                        (list :status :up-to-date :pkg pkg)
-                      (list :status :failed :pkg pkg :error (error-message-string sub-err)))))
-                 (error (signal (car sub-err) (cdr sub-err))))))
-            (t
-             (let* ((installed-desc (cadr (assq pkg package-alist)))
-                    (archive-desc (cadr (assq pkg package-archive-contents)))
-                    (inst-ver (and installed-desc (package-desc-version installed-desc)))
-                    (arch-ver (and archive-desc (package-desc-version archive-desc))))
-               (if (and inst-ver arch-ver (version-list-< inst-ver arch-ver))
-                   (progn
-                     (package-install pkg)
-                     (funcall finalize-desc (cadr (assq pkg package-alist)) t)
-                     (let ((res (list :status :upgraded
-                                      :pkg pkg
-                                      :from (package-version-join inst-ver)
-                                      :to (package-version-join arch-ver))))
-                       (arch-elp--run-package-updated-hooks pkg 'upgraded res)
-                       res))
-                 (list :status :up-to-date :pkg pkg)))))))
-      (error
-       (list :status :failed :pkg pkg :error (error-message-string err))))))
+    (arch-elp--with-deferred-quickstart
+      (condition-case err
+          (pcase act
+            ('reinstall
+             (unless (assq pkg package-archive-contents)
+               (user-error "Package `%s' is not available in any configured archive" pkg))
+             (let* ((prev-desc (cadr (assq pkg package-alist)))
+                    (prev-ver (and prev-desc
+                                   (package-version-join (package-desc-version prev-desc)))))
+               (if (and prev-desc (fboundp 'package-reinstall))
+                   (package-reinstall pkg)
+                 (package-install pkg))
+               (let* ((new-desc (cadr (assq pkg package-alist)))
+                      (new-ver (and new-desc
+                                    (package-version-join (package-desc-version new-desc))))
+                      (res (list :status :upgraded :pkg pkg :from prev-ver :to new-ver)))
+                 (funcall finalize-desc new-desc t)
+                 (arch-elp--run-package-updated-hooks pkg 'upgraded res)
+                 res)))
+            ('install
+             (if (package-installed-p pkg)
+                 (list :status :already-installed :pkg pkg)
+               (funcall install-fresh)))
+            (_
+             (cond
+              ((not (package-installed-p pkg))
+               (funcall install-fresh))
+              ((and arch-commit
+                    (arch-elp--commit-matches-p pkg arch-commit))
+               (list :status :up-to-date :pkg pkg))
+              ((fboundp 'package-upgrade)
+               (let* ((installed-desc (cadr (assq pkg package-alist)))
+                      (inst-ver (and installed-desc (package-desc-version installed-desc))))
+                 (condition-case sub-err
+                     (progn
+                       (package-upgrade pkg)
+                       (let* ((new-desc (cadr (assq pkg package-alist)))
+                              (new-ver (and new-desc (package-desc-version new-desc)))
+                              (from-str (and inst-ver (package-version-join inst-ver)))
+                              (to-str (and new-ver (package-version-join new-ver)))
+                              (res (list :status :upgraded :pkg pkg :from from-str :to to-str)))
+                         (funcall finalize-desc new-desc nil)
+                         (arch-elp--run-package-updated-hooks pkg 'upgraded res)
+                         res))
+                   (user-error
+                    (let ((arch-desc (cadr (assq pkg package-archive-contents))))
+                      (if (and arch-desc
+                               (or (null inst-ver)
+                                   (not (version-list-< inst-ver
+                                                        (package-desc-version arch-desc)))))
+                          (list :status :up-to-date :pkg pkg)
+                        (list :status :failed :pkg pkg :error (error-message-string sub-err)))))
+                   (error (signal (car sub-err) (cdr sub-err))))))
+              (t
+               (let* ((installed-desc (cadr (assq pkg package-alist)))
+                      (archive-desc (cadr (assq pkg package-archive-contents)))
+                      (inst-ver (and installed-desc (package-desc-version installed-desc)))
+                      (arch-ver (and archive-desc (package-desc-version archive-desc))))
+                 (if (and inst-ver arch-ver (version-list-< inst-ver arch-ver))
+                     (progn
+                       (package-install pkg)
+                       (funcall finalize-desc (cadr (assq pkg package-alist)) t)
+                       (let ((res (list :status :upgraded
+                                        :pkg pkg
+                                        :from (package-version-join inst-ver)
+                                        :to (package-version-join arch-ver))))
+                         (arch-elp--run-package-updated-hooks pkg 'upgraded res)
+                         res))
+                   (list :status :up-to-date :pkg pkg)))))))
+        (error
+         (list :status :failed :pkg pkg :error (error-message-string err)))))))
 
 ;;; Summary & Logging Helpers
 
@@ -1462,11 +1492,12 @@ If REFRESH is non-nil, call `package-refresh-contents' first."
       (let ((results nil)
             (total (length target-pkgs))
             (idx 0))
-        (dolist (pkg target-pkgs)
-          (cl-incf idx)
-          (let ((res (arch-elp--process-package pkg action nil)))
-            (push res results)
-            (arch-elp--log-item-result idx total pkg res)))
+        (let ((arch-elp--defer-quickstart-refresh t))
+          (dolist (pkg target-pkgs)
+            (cl-incf idx)
+            (let ((res (arch-elp--process-package pkg action nil)))
+              (push res results)
+              (arch-elp--log-item-result idx total pkg res))))
         (let ((final-res (nreverse results)))
           (arch-elp--report-summary final-res action)
           (run-hook-with-args 'arch-elp-bootstrap-finished-functions final-res action)
@@ -1577,7 +1608,8 @@ when complete and returns a cancellation handle function."
                 (unless cancelled
                   (if queue
                       (let* ((pkg (pop queue))
-                             (res (arch-elp--process-package pkg action nil)))
+                             (res (let ((arch-elp--defer-quickstart-refresh t))
+                                    (arch-elp--process-package pkg action nil))))
                         (cl-incf idx)
                         (push res results)
                         (arch-elp--log-item-result idx total pkg res)
@@ -1940,32 +1972,34 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
     (when (and (not (eq eff-act 'remove))
                (not (bound-and-true-p package-archive-contents)))
       (package-initialize))
-    (if (eq eff-act 'remove)
-        (let ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist)))))
-          (if (null desc)
-              (hitl-plan-skip "not installed")
-            (package-delete desc)
-            (when (require 'arch-elp-setup nil t)
-              (arch-elp-setup-handle-package-event pkg 'removed))
-            (let ((res (list :status :removed :pkg pkg)))
-              (arch-elp--plan-record-result session res)
-              t)))
-      (let* ((ver (arch-elp--installed-version pkg))
-             (ts (arch-elp--package-previous-timestamps pkg ver))
-             (raw-res (arch-elp--process-package pkg eff-act nil))
-             (res (append raw-res ts))
-             (status (plist-get res :status))
-             (utd (memq status '(:up-to-date :already-installed))))
-        (arch-elp--plan-record-result session res)
-        (when-let* ((to-ver (or (plist-get res :to) (arch-elp--installed-version pkg))))
-          (setf (hitl-plan-step-target step)
-                (plist-put (copy-sequence target) :to to-ver)))
-        (cond
-         ((eq status :failed)
-          (error "%s" (or (plist-get res :error) "Package operation failed")))
-         (utd
-          (hitl-plan-skip "current"))
-         (t t))))))
+    (let ((arch-elp--defer-quickstart-refresh t))
+      (arch-elp--with-deferred-quickstart
+        (if (eq eff-act 'remove)
+            (let ((desc (and (boundp 'package-alist) (cadr (assq pkg package-alist)))))
+              (if (null desc)
+                  (hitl-plan-skip "not installed")
+                (package-delete desc)
+                (when (require 'arch-elp-setup nil t)
+                  (arch-elp-setup-handle-package-event pkg 'removed))
+                (let ((res (list :status :removed :pkg pkg)))
+                  (arch-elp--plan-record-result session res)
+                  t)))
+          (let* ((ver (arch-elp--installed-version pkg))
+                 (ts (arch-elp--package-previous-timestamps pkg ver))
+                 (raw-res (arch-elp--process-package pkg eff-act nil))
+                 (res (append raw-res ts))
+                 (status (plist-get res :status))
+                 (utd (memq status '(:up-to-date :already-installed))))
+            (arch-elp--plan-record-result session res)
+            (when-let* ((to-ver (or (plist-get res :to) (arch-elp--installed-version pkg))))
+              (setf (hitl-plan-step-target step)
+                    (plist-put (copy-sequence target) :to to-ver)))
+            (cond
+             ((eq status :failed)
+              (error "%s" (or (plist-get res :error) "Package operation failed")))
+             (utd
+              (hitl-plan-skip "current"))
+             (t t))))))))
 
 (defun arch-elp--plan-op-repo-install ()
   "Execute `repo-install' for current `hitl-plan' step (sprite-async or sync)."
@@ -1985,7 +2019,8 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
           (arch-elp--plan-record-result session (list :status :up-to-date :pkg pkg))
           (hitl-plan-skip "current"))
       (if (not sprite-async-p)
-          (let* ((res (arch-elp--process-repository-package pkg stream))
+          (let* ((res (let ((arch-elp--defer-quickstart-refresh t))
+                        (arch-elp--process-repository-package pkg stream)))
                  (status (plist-get res :status)))
             (arch-elp--plan-record-result session res)
             (when-let* ((to-ver (or (plist-get res :to) (arch-elp--installed-version pkg))))
@@ -2082,9 +2117,10 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
                                                  (prev-ver (and prev-desc
                                                                 (package-version-join
                                                                  (package-desc-version prev-desc)))))
-                                            (arch-elp--install-built-artifact
-                                             pkg artifact recipe prev-ver clean-hash
-                                             (or stream 'snapshot) t))
+                                            (let ((arch-elp--defer-quickstart-refresh t))
+                                              (arch-elp--install-built-artifact
+                                               pkg artifact recipe prev-ver clean-hash
+                                               (or stream 'snapshot) t)))
                                         (let ((stage (plist-get build-res :stage))
                                               (err-msg (or (plist-get build-res :error)
                                                            "Build failed in sprite worker")))
@@ -2128,12 +2164,13 @@ ACTION is `install', `upgrade', `reinstall', or `remove'."
           (remove #'arch-elp--on-bootstrap-finished
                   arch-elp-bootstrap-finished-functions))
          (callback (plist-get session :callback)))
-    (when (and changed quickstart-enabled)
-      (arch-elp-flush-package-quickstart t))
     (when changed
-      (condition-case nil
-          (arch-elp-clean-stale-packages t)
-        (error nil)))
+      (let ((arch-elp--defer-quickstart-refresh t))
+        (condition-case nil
+            (arch-elp-clean-stale-packages t)
+          (error nil))))
+    (when (and (or changed arch-elp-quickstart-rebuild-needed) quickstart-enabled)
+      (arch-elp-flush-package-quickstart t))
     (let ((stats (hitl-plan-async-stats plan)))
       (when (eq arch-elp--active-plan plan)
         (setq arch-elp--active-plan nil
@@ -2453,11 +2490,12 @@ the background without displaying `*Arch ELPA Progress*'."
                  (results nil)
                  (total (length to-install))
                  (idx 0))
-            (dolist (pkg to-install)
-              (cl-incf idx)
-              (let ((res (arch-elp--process-package pkg 'install nil)))
-                (push res results)
-                (arch-elp--log-item-result idx total pkg res)))
+            (let ((arch-elp--defer-quickstart-refresh t))
+              (dolist (pkg to-install)
+                (cl-incf idx)
+                (let ((res (arch-elp--process-package pkg 'install nil)))
+                  (push res results)
+                  (arch-elp--log-item-result idx total pkg res))))
             (let ((final-res (nreverse results)))
               (arch-elp--report-summary final-res 'install)
               (run-hook-with-args 'arch-elp-bootstrap-finished-functions final-res 'install)
@@ -2913,8 +2951,9 @@ STREAM defaults to `snapshot' (or `elpaish-release-mode')."
            (dest-file (elpaish-build-package recipe effective-stream)))
       (unless (and dest-file (file-exists-p dest-file))
         (error "Failed to build package artifact for %s" pkg-name))
-      (arch-elp--install-built-artifact
-       pkg-sym dest-file recipe nil clean-hash effective-stream nil)
+      (let ((arch-elp--defer-quickstart-refresh t))
+        (arch-elp--install-built-artifact
+         pkg-sym dest-file recipe nil clean-hash effective-stream nil))
       (arch-elp-schedule-quickstart-refresh)
       (logx-info :cat 'arch.bootstrap :echo t
                  :msg (format "[arch-elp] Successfully rebuilt and reinstalled %s from %s"
@@ -2927,30 +2966,31 @@ STREAM defaults to `snapshot' (or `elpaish-release-mode')."
   "Upgrade or reinstall PKG and return a structured ops plist.
 When REINSTALL is non-nil, force reinstallation of PKG."
   (let ((old (arch-elp--installed-version pkg)))
-    (condition-case err
-        (if reinstall
-            (progn
-              (if (fboundp 'package-reinstall)
-                  (package-reinstall pkg)
-                (package-install pkg))
+    (arch-elp--with-deferred-quickstart
+      (condition-case err
+          (if reinstall
+              (progn
+                (if (fboundp 'package-reinstall)
+                    (package-reinstall pkg)
+                  (package-install pkg))
+                (list :package (symbol-name pkg)
+                      :status "reinstalled"
+                      :from (unless (string= old "not installed") old)
+                      :to (let ((v (arch-elp--installed-version pkg)))
+                            (unless (string= v "not installed") v))))
+            (let ((res (arch-elp--process-package pkg 'upgrade nil)))
               (list :package (symbol-name pkg)
-                    :status "reinstalled"
-                    :from (unless (string= old "not installed") old)
-                    :to (let ((v (arch-elp--installed-version pkg)))
-                          (unless (string= v "not installed") v))))
-          (let ((res (arch-elp--process-package pkg 'upgrade nil)))
-            (list :package (symbol-name pkg)
-                  :status (pcase (plist-get res :status)
-                            (:upgraded "upgraded")
-                            (:installed "installed")
-                            (:up-to-date "up-to-date")
-                            (_ "error"))
-                  :from (plist-get res :from)
-                  :to (plist-get res :to)
-                  :error (plist-get res :error))))
-      (error (list :package (symbol-name pkg)
-                   :status "error"
-                   :error (error-message-string err))))))
+                    :status (pcase (plist-get res :status)
+                              (:upgraded "upgraded")
+                              (:installed "installed")
+                              (:up-to-date "up-to-date")
+                              (_ "error"))
+                    :from (plist-get res :from)
+                    :to (plist-get res :to)
+                    :error (plist-get res :error))))
+        (error (list :package (symbol-name pkg)
+                     :status "error"
+                     :error (error-message-string err)))))))
 
 ;;;###autoload
 (cl-defun arch-elp-ops-upgrade (&key packages all refresh reinstall async pool-size)
@@ -2997,13 +3037,14 @@ POOL-SIZE workers and returns immediately without calling synchronous
         (package-refresh-contents))
       (let ((targets (funcall select-targets))
             upgraded failed (current 0))
-        (dolist (pkg targets)
-          (let ((res (arch-elp--ops-upgrade-one pkg reinstall)))
-            (pcase (plist-get res :status)
-              ((or "upgraded" "installed" "reinstalled") (push res upgraded))
-              ("up-to-date" (cl-incf current))
-              (_ (push res failed)))))
-        (when upgraded
+        (let ((arch-elp--defer-quickstart-refresh t))
+          (dolist (pkg targets)
+            (let ((res (arch-elp--ops-upgrade-one pkg reinstall)))
+              (pcase (plist-get res :status)
+                ((or "upgraded" "installed" "reinstalled") (push res upgraded))
+                ("up-to-date" (cl-incf current))
+                (_ (push res failed))))))
+        (when (or upgraded arch-elp-quickstart-rebuild-needed)
           (arch-elp-schedule-quickstart-refresh))
         (list :status (if failed "partial_error" "ok")
               :upgraded (vconcat (nreverse upgraded))
