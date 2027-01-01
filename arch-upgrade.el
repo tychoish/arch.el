@@ -25,6 +25,45 @@ Each group is upgraded on demand with `arch-upgrade-group' on the selected host.
   :type '(alist :key-type symbol :value-type (repeat string))
   :group 'arch)
 
+(defcustom arch-upgrade-host-packages nil
+  "Alist mapping `everywhere' and host names to package lists.
+Keys may be host strings or symbols.  Values contain package symbols or strings.
+The selected host's packages are combined with the everywhere packages."
+  :type '(alist :key-type sexp :value-type (repeat sexp))
+  :group 'arch)
+
+(defun arch-upgrade-host-packages (&optional host)
+  "Return unique configured package names for HOST and everywhere.
+HOST defaults to the selected TRAMP host, or the local system name."
+  (let* ((host (or host (and arch-host (file-remote-p arch-host 'host))
+                   (system-name)))
+         (entries (seq-filter
+                   (lambda (entry)
+                     (member (format "%s" (car entry))
+                             (list "everywhere" host)))
+                   arch-upgrade-host-packages)))
+    (arch-upgrade--names (mapcar #'cdr entries))))
+
+;;;###autoload
+(defun arch-upgrade-configured-host ()
+  "Upgrade the everywhere and selected host package lists."
+  (interactive)
+  (arch-upgrade-packages
+   (or (arch-upgrade-host-packages)
+       (user-error "No packages configured for this host"))))
+
+;;;###autoload
+(defun arch-upgrade-copy-foreign-packages ()
+  "Copy installed foreign package names as an Elisp symbol list."
+  (interactive)
+  (let* ((backend (arch--default-backend))
+         (foreign (funcall (or (arch-backend-foreign-fn backend)
+                               (user-error "Backend cannot list foreign packages"))))
+         (names (sort (map-keys foreign) #'string-lessp))
+         (value (mapcar #'intern names)))
+    (kill-new (prin1-to-string value))
+    (message "Copied %d foreign package names" (length value))))
+
 (defvar arch-upgrade--sessions (make-hash-table :test #'equal)
   "Runtime state for active `arch' upgrade plans keyed by plan ID.")
 

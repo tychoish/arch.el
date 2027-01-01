@@ -21,6 +21,27 @@
     (should-error (arch-register-upgrade-package "--option") :type 'user-error)
     (should-not arch-upgrade-packages-list)))
 
+(ert-deftest arch-upgrade-host-selection ()
+  (let ((arch-upgrade-host-packages
+         '((everywhere one two) (alpha two three) (beta four))))
+    (should (equal (arch-upgrade-host-packages "alpha")
+                   '("one" "two" "three")))
+    (should (equal (arch-upgrade-host-packages "unknown") '("one" "two")))))
+
+(ert-deftest arch-upgrade-host-selection-remote ()
+  (let ((arch-host "/ssh:alpha:/")
+        (arch-upgrade-host-packages '((everywhere one) (alpha two))))
+    (should (equal (arch-upgrade-host-packages) '("one" "two")))))
+
+(ert-deftest arch-upgrade-copy-foreign-package-list ()
+  (let* ((foreign (make-hash-table :test #'equal))
+         (backend (arch-backend--make :foreign-fn (lambda () foreign)))
+         (kill-ring nil))
+    (setf (map-elt foreign "zeta") t (map-elt foreign "alpha") t)
+    (cl-letf (((symbol-function 'arch--default-backend) (lambda () backend)))
+      (arch-upgrade-copy-foreign-packages)
+      (should (equal (current-kill 0) "(alpha zeta)")))))
+
 (defmacro arch-upgrade-test--with-runner (&rest body)
   "Run BODY with a harmless backend and an isolated `hitl-plan' store."
   (declare (indent 0))
