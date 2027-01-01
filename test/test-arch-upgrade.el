@@ -23,24 +23,53 @@
 
 (ert-deftest arch-upgrade-host-selection ()
   (let ((arch-upgrade-host-packages
-         '((everywhere one two) (alpha two three) (beta four))))
-    (should (equal (arch-upgrade-host-packages "alpha")
+         '(((default . nil) one two) ((default . alpha) two three)
+           ((default . beta) four) ((other . t) five))))
+    (should (equal (arch-upgrade--configured-packages 'default "alpha")
                    '("one" "two" "three")))
-    (should (equal (arch-upgrade-host-packages "unknown") '("one" "two")))))
+    (should (equal (arch-upgrade--configured-packages 'default "unknown")
+                   '("one" "two")))
+    (should (equal (arch-upgrade--configured-packages 'other "alpha")
+                   '("five")))))
 
 (ert-deftest arch-upgrade-host-selection-remote ()
   (let ((arch-host "/ssh:alpha:/")
-        (arch-upgrade-host-packages '((everywhere one) (alpha two))))
-    (should (equal (arch-upgrade-host-packages) '("one" "two")))))
+        (arch-upgrade-host-packages
+         '(((default . nil) one) ((default . "alpha") two))))
+    (should (equal (arch-upgrade--configured-packages 'default) '("one" "two")))))
 
-(ert-deftest arch-upgrade-copy-foreign-package-list ()
-  (let* ((foreign (make-hash-table :test #'equal))
-         (backend (arch-backend--make :foreign-fn (lambda () foreign)))
+(ert-deftest arch-upgrade-export-installed-package-list ()
+  (let* ((backend (arch-backend--make
+                   :list-fn (lambda () (list (arch-pkg--make :name "zeta")
+                                             (arch-pkg--make :name "alpha")))))
          (kill-ring nil))
-    (setf (map-elt foreign "zeta") t (map-elt foreign "alpha") t)
     (cl-letf (((symbol-function 'arch--default-backend) (lambda () backend)))
-      (arch-upgrade-copy-foreign-packages)
+      (arch-upgrade-export-installed-packages)
       (should (equal (current-kill 0) "(alpha zeta)")))))
+
+(ert-deftest arch-upgrade-prefix-selects-group ()
+  (let ((arch-upgrade-host-packages '(((other . nil) one)))
+        (current-prefix-arg '(4))
+        (captured nil))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "other"))
+              ((symbol-function 'arch--default-backend)
+               (lambda () (arch-backend--make
+                           :list-fn (lambda () (list (arch-pkg--make :name "one"))))))
+              ((symbol-function 'yes-or-no-p)
+               (lambda (prompt) (setq captured prompt) nil)))
+      (call-interactively #'arch-upgrade-packages)
+      (should (string-match-p "Upgrade 1 packages" captured)))))
+
+(ert-deftest arch-upgrade-group-selector-includes-legacy-and-filters-hosts ()
+  (let ((arch-upgrade-package-groups '((legacy . (one))))
+        (arch-upgrade-host-packages '(((remote-only . "elsewhere") two)))
+        (arch-host "/ssh:alpha:/")
+        (candidates nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt choices &rest _)
+                 (setq candidates choices) "legacy")))
+      (should (equal (arch-upgrade--read-group) '("one")))
+      (should (equal candidates '("legacy"))))))
 
 (defmacro arch-upgrade-test--with-runner (&rest body)
   "Run BODY with a harmless backend and an isolated `hitl-plan' store."

@@ -26,43 +26,52 @@ Each group is upgraded on demand with `arch-upgrade-group' on the selected host.
   :group 'arch)
 
 (defcustom arch-upgrade-host-packages nil
-  "Alist mapping `everywhere' and host names to package lists.
-Keys may be host strings or symbols.  Values contain package symbols or strings.
-The selected host's packages are combined with the everywhere packages."
-  :type '(alist :key-type sexp :value-type (repeat sexp))
+  "Alist mapping (GROUP . HOST) to package lists.
+HOST is a host name, or nil (or t) for all hosts.  GROUP is a symbol;
+`default' is used by `arch-upgrade-packages' without a prefix argument.
+Package names may be symbols or strings."
+  :type '(alist :key-type (cons symbol sexp) :value-type (repeat sexp))
   :group 'arch)
 
-(defun arch-upgrade-host-packages (&optional host)
-  "Return unique configured package names for HOST and everywhere.
+(defun arch-upgrade--configured-packages (group &optional host)
+  "Return GROUP packages for HOST and all hosts, without duplicates.
 HOST defaults to the selected TRAMP host, or the local system name."
   (let* ((host (or host (and arch-host (file-remote-p arch-host 'host))
                    (system-name)))
          (entries (seq-filter
                    (lambda (entry)
-                     (member (format "%s" (car entry))
-                             (list "everywhere" host)))
+                     (let ((key (car entry)))
+                       (and (consp key) (eq (car key) group)
+                            (or (memq (cdr key) '(nil t))
+                                (equal (format "%s" (cdr key)) host)))))
                    arch-upgrade-host-packages)))
-    (arch-upgrade--names (mapcar #'cdr entries))))
+    (arch-upgrade--names
+     (cons (cdr (assq group arch-upgrade-package-groups))
+           (seq-map #'cdr entries)))))
+
+(defun arch-upgrade--read-group ()
+  "Read a configured package group for the selected host."
+  (let* ((names (append (seq-map #'car arch-upgrade-package-groups)
+                        (seq-map #'caar arch-upgrade-host-packages)))
+         (groups (thread-last names
+                   (seq-uniq)
+                   (seq-filter #'arch-upgrade--configured-packages)
+                   (seq-map #'symbol-name)))
+         (group (intern (completing-read "Upgrade group: " groups nil t))))
+    (or (arch-upgrade--configured-packages group)
+        (user-error "No packages configured for group %s on this host" group))))
 
 ;;;###autoload
-(defun arch-upgrade-configured-host ()
-  "Upgrade the everywhere and selected host package lists."
-  (interactive)
-  (arch-upgrade-packages
-   (or (arch-upgrade-host-packages)
-       (user-error "No packages configured for this host"))))
-
-;;;###autoload
-(defun arch-upgrade-copy-foreign-packages ()
-  "Copy installed foreign package names as an Elisp symbol list."
+(defun arch-upgrade-export-installed-packages ()
+  "Copy all installed package names as an Elisp symbol list."
   (interactive)
   (let* ((backend (arch--default-backend))
-         (foreign (funcall (or (arch-backend-foreign-fn backend)
-                               (user-error "Backend cannot list foreign packages"))))
-         (names (sort (map-keys foreign) #'string-lessp))
-         (value (mapcar #'intern names)))
+         (packages (funcall (or (arch-backend-list-fn backend)
+                                (user-error "Backend cannot list installed packages"))))
+         (names (sort (seq-map #'arch-pkg-name packages) #'string-lessp))
+         (value (seq-map #'intern names)))
     (kill-new (prin1-to-string value))
-    (message "Copied %d foreign package names" (length value))))
+    (message "Copied %d installed package names" (length value))))
 
 (defvar arch-upgrade--sessions (make-hash-table :test #'equal)
   "Runtime state for active `arch' upgrade plans keyed by plan ID.")
@@ -265,11 +274,15 @@ MODE is `upgrade' or `abs-install'."
 
 ;;;###autoload
 (defun arch-upgrade-packages (&optional packages)
-  "Upgrade installed PACKAGES, defaulting to `arch-upgrade-packages-list'.
+  "Upgrade installed PACKAGES, or the configured default group on this host.
+With a prefix argument, select a configured group.  Explicit PACKAGES take
+precedence; `arch-upgrade-packages-list' is a fallback for existing setups.
 Confirm once, then execute asynchronously in a `hitl-plan-mode' buffer.
 Return the review buffer, or nil when confirmation is declined."
-  (interactive)
-  (let* ((names (or (arch-upgrade--names (or packages arch-upgrade-packages-list))
+  (interactive (list (when current-prefix-arg (arch-upgrade--read-group))))
+  (let* ((names (or (arch-upgrade--names
+                     (or packages (arch-upgrade--configured-packages 'default)
+                         arch-upgrade-packages-list))
                     (user-error "No upgrade packages configured")))
          (backend (arch--default-backend))
          (installed (funcall (arch-backend-list-fn backend)))
