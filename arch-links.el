@@ -361,6 +361,21 @@ Issue kinds: `invalid-def', `duplicate-destination', `relative-target',
 
 ;;;; Inspection & state reporting
 
+(defun arch-links--classify-status
+    (path target path-exists target-exists symlink-target actual)
+  "Classify managed symlink state for PATH against TARGET.
+Uses PATH-EXISTS, TARGET-EXISTS, SYMLINK-TARGET, and resolved ACTUAL."
+  (cond
+   ((not path-exists)
+    (if target-exists 'missing 'missing-target))
+   ((not symlink-target)
+    'conflict)
+   ((not (file-exists-p path))
+    'broken)
+   ((equal (file-truename actual) (file-truename target))
+    'ok)
+   (t 'wrong-target)))
+
 (defun arch-links-check-link (def &optional system)
   "Inspect symlink DEF for SYSTEM and return a status plist.
 Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo',
@@ -378,16 +393,8 @@ Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo',
          (relative-p (if symlink-target
                          (not (file-name-absolute-p symlink-target))
                        (arch-links--relative-target-p declared-raw system)))
-         (status (cond
-                  ((not path-exists)
-                   (if target-exists 'missing 'missing-target))
-                  ((not symlink-target)
-                   'conflict)
-                  ((not (file-exists-p path))
-                   'broken)
-                  ((equal (file-truename actual) (file-truename target))
-                   'ok)
-                  (t 'wrong-target))))
+         (status (arch-links--classify-status
+                  path target path-exists target-exists symlink-target actual)))
     (list :name (arch-link-def-name norm)
           :path path
           :target target
@@ -398,20 +405,50 @@ Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo',
           :update (arch-link-def-update norm)
           :sudo (arch-link-def-sudo norm))))
 
+(defun arch-links--skip-symlink-p
+    (resolved exists ignore-targets system skip-missing skip-resolved)
+  "Return non-nil when discovered symlink RESOLVED should be skipped.
+Uses EXISTS, IGNORE-TARGETS for SYSTEM, SKIP-MISSING, and SKIP-RESOLVED."
+  (cond
+   ((arch-links--prefix-match-p resolved ignore-targets system) t)
+   ((and skip-missing (not exists)) t)
+   ((and skip-resolved exists) t)
+   (t nil)))
+
 (defun arch-links--symlink-record
     (entry sym ignore-targets system skip-missing skip-resolved)
   "Return a discovery record plist for symlink ENTRY pointing to SYM, or nil.
 Skips entries matching IGNORE-TARGETS for SYSTEM or SKIP-MISSING/SKIP-RESOLVED."
   (let* ((resolved (expand-file-name sym (file-name-directory entry)))
          (exists (file-exists-p resolved)))
-    (unless (or (arch-links--prefix-match-p resolved ignore-targets system)
-                (and skip-missing (not exists))
-                (and skip-resolved exists))
+    (unless (arch-links--skip-symlink-p
+             resolved exists ignore-targets system skip-missing skip-resolved)
       (list :path entry
             :actual resolved
             :raw-target sym
             :relative-p (not (file-name-absolute-p sym))
             :exists exists))))
+
+(defun arch-links--list-dir-entries (dir)
+  "Return non-dot entries directly inside DIR, or nil on file errors."
+  (condition-case nil
+      (directory-files dir t directory-files-no-dot-files-regexp t)
+    (file-error nil)))
+
+(defun arch-links--classify-dir-entry
+    (entry ignore-paths ignore-targets system skip-missing skip-resolved)
+  "Inspect directory ENTRY for symlink discovery.
+Skips entries matching IGNORE-PATHS or IGNORE-TARGETS for SYSTEM, honoring
+SKIP-MISSING and SKIP-RESOLVED.  Returns `(link . RECORD)', `(dir . ENTRY)',
+or nil."
+  (unless (arch-links--prefix-match-p entry ignore-paths system)
+    (if-let* ((sym (file-symlink-p entry)))
+        (when-let* ((rec (arch-links--symlink-record
+                          entry sym ignore-targets system
+                          skip-missing skip-resolved)))
+          (cons 'link rec))
+      (when (file-directory-p entry)
+        (cons 'dir entry)))))
 
 (cl-defun arch-links--collect-symlinks
     (dir ignore-paths ignore-targets &key system skip-missing skip-resolved)
@@ -424,17 +461,12 @@ When SKIP-MISSING or SKIP-RESOLVED is non-nil, omits matching links."
     (while stack
       (let ((cur (pop stack)))
         (unless (arch-links--prefix-match-p cur ignore-paths system)
-          (dolist (entry (condition-case nil
-                             (directory-files cur t directory-files-no-dot-files-regexp t)
-                           (file-error nil)))
-            (unless (arch-links--prefix-match-p entry ignore-paths system)
-              (if-let* ((sym (file-symlink-p entry)))
-                  (when-let* ((rec (arch-links--symlink-record
-                                    entry sym ignore-targets system
-                                    skip-missing skip-resolved)))
-                    (push rec result))
-                (when (file-directory-p entry)
-                  (push entry stack))))))))
+          (dolist (entry (arch-links--list-dir-entries cur))
+            (pcase (arch-links--classify-dir-entry
+                    entry ignore-paths ignore-targets system
+                    skip-missing skip-resolved)
+              (`(link . ,rec) (push rec result))
+              (`(dir . ,sub) (push sub stack)))))))
     (nreverse result)))
 
 (defun arch-links-find-untracked (scope &optional system)
@@ -451,9 +483,9 @@ Respects SCOPE and global ignore prefixes and SCOPE skip flags."
     (unless prefix
       (user-error "Scope %S has no prefix directory" (arch-link-scope-name scope)))
     (seq-do (lambda (entry)
-              (when (arch-links--entry-for-system-p entry sys)
-                (let ((norm (arch-links--normalize-def entry sys)))
-                  (setf (map-elt managed (arch-link-def-path norm)) t))))
+              (when-let* ((_ (arch-links--entry-for-system-p entry sys))
+                          (norm (arch-links--normalize-def entry sys)))
+                (setf (map-elt managed (arch-link-def-path norm)) t)))
             (arch-link-scope-links scope))
     (let ((found (arch-links--collect-symlinks
                   (arch-links-expand-path prefix sys)
@@ -680,22 +712,22 @@ and optional `:error'."
                   (string-join (seq-map (lambda (i) (plist-get i :path)) dups) ", ")))
     (seq-do
      (lambda (info)
-       (let ((path (plist-get info :path)))
-         (when (map-elt selected-set path)
-           (let ((can-update (and allow-update (plist-get info :update))))
-             (condition-case err
-                 (push (list :path path
-                             :target (plist-get info :target)
-                             :status (plist-get info :status)
-                             :outcome (arch-links--apply-link info can-update))
-                       outcomes)
-               (error
-                (push (list :path path
-                            :target (plist-get info :target)
-                            :status (plist-get info :status)
-                            :outcome 'error
-                            :error (error-message-string err))
-                      outcomes)))))))
+       (when-let* ((path (plist-get info :path))
+                   (_ (map-elt selected-set path)))
+         (let ((can-update (and allow-update (plist-get info :update))))
+           (condition-case err
+               (push (list :path path
+                           :target (plist-get info :target)
+                           :status (plist-get info :status)
+                           :outcome (arch-links--apply-link info can-update))
+                     outcomes)
+             (error
+              (push (list :path path
+                          :target (plist-get info :target)
+                          :status (plist-get info :status)
+                          :outcome 'error
+                          :error (error-message-string err))
+                    outcomes))))))
      (plist-get inspection :managed))
     (nreverse outcomes)))
 
@@ -715,18 +747,19 @@ and optional `:error'."
 (defun arch-links--apply-step ()
   "Apply the current `hitl-plan' step, suspending for sudo escalation."
   (let ((info hitl-plan-current-target))
-    (when (and (plist-get info :sudo)
-               (eq (hitl-plan-execution hitl-plan-current-plan) 'steps))
-      (let ((action (if (eq (plist-get info :status) 'missing) 'create 'update)))
-        (hitl-plan-suspend
-         (list :kind 'sudo-escalation
-               :path (plist-get info :path)
-               :target (plist-get info :target)
-               :action action
-               :prompt (format "Escalate with sudo to %s %s -> %s?"
-                               action
-                               (plist-get info :path)
-                               (plist-get info :target))))))
+    (when-let* ((_ (plist-get info :sudo))
+                (_ (eq (hitl-plan-execution hitl-plan-current-plan) 'steps))
+                (action (if (eq (plist-get info :status) 'missing)
+                            'create 'update)))
+      (hitl-plan-suspend
+       (list :kind 'sudo-escalation
+             :path (plist-get info :path)
+             :target (plist-get info :target)
+             :action action
+             :prompt (format "Escalate with sudo to %s %s -> %s?"
+                             action
+                             (plist-get info :path)
+                             (plist-get info :target)))))
     (arch-links--apply-link info (plist-get info :update))))
 
 (defun arch-links--resume-step (approved)
