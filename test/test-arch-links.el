@@ -246,5 +246,94 @@
                '("/tmp/{{hostname}}/cache/")
                "thishost")))
 
+(ert-deftest arch-links-test/relative-discovery-and-skip-flags ()
+  "Verify relative symlink resolution, target ignores, and skip flags."
+  (let* ((dir (make-temp-file "arch-links-inspect-" t))
+         (sub (expand-file-name "sub" dir))
+         (ignored-target-dir (expand-file-name "ignored-tgt" dir))
+         (target (expand-file-name "real" sub))
+         (ignored-target (expand-file-name "skip-me" ignored-target-dir))
+         (rel-ok (expand-file-name "rel-ok" sub))
+         (rel-broken (expand-file-name "rel-broken" sub))
+         (skip-tgt-link (expand-file-name "to-ignored" dir)))
+    (unwind-protect
+        (progn
+          (make-directory sub t)
+          (make-directory ignored-target-dir t)
+          (write-region "real" nil target)
+          (write-region "skip" nil ignored-target)
+          (make-symbolic-link "real" rel-ok)
+          (make-symbolic-link "missing-rel" rel-broken)
+          (make-symbolic-link ignored-target skip-tgt-link)
+          ;; Default discovery finds both relative links, skips ignored target.
+          (let* ((scope (arch-link-scope-create
+                         :name 'rel-scope
+                         :prefix dir
+                         :ignore-targets (list ignored-target-dir)))
+                 (all (arch-links-find-untracked scope "testhost"))
+                 (ok-rec (seq-find (lambda (i) (equal (plist-get i :path) rel-ok)) all))
+                 (brk-rec (seq-find (lambda (i) (equal (plist-get i :path) rel-broken)) all)))
+            (should (= 2 (length all)))
+            (should ok-rec)
+            (should (eq 'untracked (plist-get ok-rec :status)))
+            (should (equal (plist-get ok-rec :actual) target))
+            (should (equal (plist-get ok-rec :raw-target) "real"))
+            (should (plist-get ok-rec :relative-p))
+            (should brk-rec)
+            (should (eq 'untracked-broken (plist-get brk-rec :status)))
+            (should (equal (plist-get brk-rec :actual)
+                           (expand-file-name "missing-rel" sub))))
+          ;; skip-missing-targets omits dangling link.
+          (let* ((scope (arch-link-scope-create
+                         :name 'skip-miss
+                         :prefix dir
+                         :ignore-targets (list ignored-target-dir)
+                         :skip-missing-targets t))
+                 (found (arch-links-find-untracked scope "testhost")))
+            (should (= 1 (length found)))
+            (should (equal (plist-get (car found) :path) rel-ok)))
+          ;; skip-resolved-targets omits resolved link.
+          (let* ((scope (arch-link-scope-create
+                         :name 'skip-ok
+                         :prefix dir
+                         :ignore-targets (list ignored-target-dir)
+                         :skip-resolved-targets t))
+                 (found (arch-links-find-untracked scope "testhost")))
+            (should (= 1 (length found)))
+            (should (equal (plist-get (car found) :path) rel-broken))))
+      (delete-directory dir t))))
+
+(ert-deftest arch-links-test/inspect-and-format-diff ()
+  "Verify structured drift inspection, plist host filtering, and diff text."
+  (let* ((dir (make-temp-file "arch-links-diff-" t))
+         (target (expand-file-name "tgt" dir))
+         (other (expand-file-name "other" dir))
+         (missing-link (expand-file-name "miss" dir))
+         (wrong-link (expand-file-name "wrong" dir))
+         (other-host-link (expand-file-name "other-host" dir)))
+    (unwind-protect
+        (progn
+          (write-region "t" nil target)
+          (write-region "o" nil other)
+          (make-symbolic-link other wrong-link)
+          (let* ((scope (arch-link-scope-create
+                         :name 'diff-scope
+                         :prefix dir
+                         :links (list (list :name "m1" :path missing-link :target target)
+                                      (list :name "m2" :path missing-link :target target)
+                                      (list :name "w" :path wrong-link :target target)
+                                      (list :name "h" :path other-host-link
+                                            :target target :system "elsewhere"))))
+                 (insp (arch-links-inspect scope "local"))
+                 (diff (arch-links-format-diff insp)))
+            (should (= 3 (plist-get (plist-get insp :summary) :managed)))
+            (should (= 1 (plist-get (plist-get insp :summary) :duplicates)))
+            (should (string-match-p "Validation issues:" diff))
+            (should (string-match-p "duplicate-destination" diff))
+            (should (string-match-p (regexp-quote missing-link) diff))
+            (should (string-match-p "expected" diff))
+            (should-not (string-match-p (regexp-quote other-host-link) diff))))
+      (delete-directory dir t))))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here

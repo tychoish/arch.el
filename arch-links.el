@@ -343,17 +343,21 @@ Issue kinds: `invalid-def', `duplicate-destination', `relative-target',
 
 (defun arch-links-check-link (def &optional system)
   "Inspect symlink DEF for SYSTEM and return a status plist.
-Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo'.
-Status is one of `ok', `missing', `missing-target', `broken',
-`wrong-target', or `conflict'."
+Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo',
+`:raw-target', and `:relative-p'.  Status is one of `ok', `missing',
+`missing-target', `broken', `wrong-target', or `conflict'."
   (let* ((norm (arch-links--normalize-def def system))
          (path (arch-link-def-path norm))
          (target (arch-link-def-target norm))
+         (declared-raw (arch-links--entry-raw-target def))
          (target-exists (file-exists-p target))
          (symlink-target (file-symlink-p path))
          (path-exists (or symlink-target (file-exists-p path)))
          (actual (when symlink-target
                    (expand-file-name symlink-target (file-name-directory path))))
+         (relative-p (if symlink-target
+                         (not (file-name-absolute-p symlink-target))
+                       (arch-links--relative-target-p declared-raw system)))
          (status (cond
                   ((not path-exists)
                    (if target-exists 'missing 'missing-target))
@@ -368,34 +372,48 @@ Status is one of `ok', `missing', `missing-target', `broken',
           :path path
           :target target
           :actual actual
+          :raw-target (or symlink-target (and relative-p declared-raw))
+          :relative-p (and relative-p t)
           :status status
           :update (arch-link-def-update norm)
           :sudo (arch-link-def-sudo norm))))
 
-(defun arch-links--collect-symlinks (dir ignore-paths ignore-targets)
-  "Recursively collect symlink paths under DIR respecting ignore prefixes."
+(defun arch-links--collect-symlinks
+    (dir ignore-paths ignore-targets &optional system skip-missing skip-resolved)
+  "Recursively collect symlink records under DIR respecting filters.
+Resolves relative targets against each symlink's own directory.
+Optional SKIP-MISSING and SKIP-RESOLVED omit broken or resolved links."
   (let ((result nil)
         (stack (list (expand-file-name dir))))
     (while stack
       (let ((cur (pop stack)))
-        (unless (arch-links--prefix-match-p cur ignore-paths)
+        (unless (arch-links--prefix-match-p cur ignore-paths system)
           (dolist (entry (condition-case nil
                              (directory-files cur t directory-files-no-dot-files-regexp t)
                            (file-error nil)))
-            (unless (arch-links--prefix-match-p entry ignore-paths)
+            (unless (arch-links--prefix-match-p entry ignore-paths system)
               (let ((sym (file-symlink-p entry)))
                 (cond
                  (sym
-                  (let ((resolved (expand-file-name sym (file-name-directory entry))))
-                    (unless (arch-links--prefix-match-p resolved ignore-targets)
-                      (push (cons entry resolved) result))))
+                  (let* ((resolved (expand-file-name sym (file-name-directory entry)))
+                         (exists (file-exists-p resolved))
+                         (ignored (or (arch-links--prefix-match-p resolved ignore-targets system)
+                                      (and skip-missing (not exists))
+                                      (and skip-resolved exists))))
+                    (unless ignored
+                      (push (list :path entry
+                                  :actual resolved
+                                  :raw-target sym
+                                  :relative-p (not (file-name-absolute-p sym))
+                                  :exists exists)
+                            result))))
                  ((file-directory-p entry)
                   (push entry stack)))))))))
     (nreverse result)))
 
 (defun arch-links-find-untracked (scope &optional system)
   "Find symlinks under SCOPE's prefix not declared in SCOPE's links.
-Respects both SCOPE and global ignore prefixes."
+Respects SCOPE and global ignore prefixes and SCOPE skip flags."
   (let* ((sys (or system (system-name)))
          (prefix (arch-link-scope-prefix scope))
          (managed (make-hash-table :test #'equal))
@@ -406,22 +424,27 @@ Respects both SCOPE and global ignore prefixes."
     (unless prefix
       (user-error "Scope %S has no prefix directory" (arch-link-scope-name scope)))
     (seq-do (lambda (entry)
-              (let ((norm (arch-links--normalize-def entry sys)))
-                (setf (map-elt managed (arch-link-def-path norm)) t)))
+              (when (arch-links--entry-for-system-p entry sys)
+                (let ((norm (arch-links--normalize-def entry sys)))
+                  (setf (map-elt managed (arch-link-def-path norm)) t))))
             (arch-link-scope-links scope))
     (let ((found (arch-links--collect-symlinks
                   (arch-links-expand-path prefix sys)
-                  ignore-paths ignore-targets))
+                  ignore-paths ignore-targets sys
+                  (arch-link-scope-skip-missing-targets scope)
+                  (arch-link-scope-skip-resolved-targets scope)))
           (untracked nil))
-      (seq-do (lambda (pair)
-                (let ((path (car pair))
-                      (actual (cdr pair)))
+      (seq-do (lambda (rec)
+                (let ((path (plist-get rec :path))
+                      (actual (plist-get rec :actual)))
                   (unless (map-elt managed path)
                     (push (list :name path
                                 :path path
                                 :target actual
                                 :actual actual
-                                :status (if (file-exists-p actual)
+                                :raw-target (plist-get rec :raw-target)
+                                :relative-p (plist-get rec :relative-p)
+                                :status (if (plist-get rec :exists)
                                             'untracked
                                           'untracked-broken))
                           untracked))))
@@ -429,18 +452,125 @@ Respects both SCOPE and global ignore prefixes."
       (nreverse untracked))))
 
 (defun arch-links-report (scope &optional system)
-  "Return a combined status report list for managed and untracked links in SCOPE."
+  "Return a combined status report for managed and untracked links in SCOPE."
   (let* ((sys (or system (system-name)))
          (managed (seq-map (lambda (entry)
                              (arch-links-check-link entry sys))
                            (seq-filter (lambda (entry)
-                                         (or (not (arch-link-def-p entry))
-                                             (null (arch-link-def-system entry))
-                                             (equal (arch-link-def-system entry) sys)))
+                                         (arch-links--entry-for-system-p entry sys))
                                        (arch-link-scope-links scope))))
          (untracked (when (arch-link-scope-prefix scope)
                       (arch-links-find-untracked scope sys))))
     (append managed untracked)))
+
+(defun arch-links--count-statuses (items)
+  "Return an alist of `(STATUS . COUNT)' for status plists in ITEMS."
+  (let ((counts (make-hash-table :test #'eq)))
+    (seq-do (lambda (info)
+              (let ((st (plist-get info :status)))
+                (setf (map-elt counts st) (1+ (or (map-elt counts st) 0)))))
+            items)
+    (map-pairs counts)))
+
+(defun arch-links-inspect (scope &optional system)
+  "Perform a read-only drift inspection of SCOPE for SYSTEM.
+Returns a plist with `:scope', `:system', `:managed', `:untracked',
+`:issues', `:duplicates', and `:summary'."
+  (let* ((sys (or system (system-name)))
+         (issues (arch-links-validate scope sys t))
+         (duplicates (seq-filter (lambda (i)
+                                   (eq (plist-get i :kind) 'duplicate-destination))
+                                 issues))
+         (managed (seq-map (lambda (entry) (arch-links-check-link entry sys))
+                           (seq-filter (lambda (entry)
+                                         (arch-links--entry-for-system-p entry sys))
+                                       (arch-link-scope-links scope))))
+         (untracked (when (arch-link-scope-prefix scope)
+                      (arch-links-find-untracked scope sys)))
+         (counts (arch-links--count-statuses (append managed untracked))))
+    (list :scope (arch-link-scope-name scope)
+          :system sys
+          :managed managed
+          :untracked untracked
+          :issues issues
+          :duplicates duplicates
+          :summary (list :total (+ (length managed) (length untracked))
+                         :managed (length managed)
+                         :untracked (length untracked)
+                         :issues (length issues)
+                         :duplicates (length duplicates)
+                         :counts counts))))
+
+(defun arch-links--format-drift-line (info)
+  "Format one status plist INFO as a compact review line."
+  (let* ((status (plist-get info :status))
+         (path (plist-get info :path))
+         (target (plist-get info :target))
+         (actual (plist-get info :actual))
+         (marker (pcase status
+                   ('missing "+")
+                   ('wrong-target "~")
+                   ('broken "!")
+                   ('conflict "X")
+                   ('missing-target "?")
+                   ('untracked "U")
+                   ('untracked-broken "D")
+                   (_ "=")))
+         (flags (string-join
+                 (delq nil (list (when (plist-get info :sudo) "sudo")
+                                 (when (plist-get info :update) "update")
+                                 (when (plist-get info :relative-p) "relative")))
+                 ","))
+         (suffix (if (string-empty-p flags) "" (format " [%s]" flags))))
+    (pcase status
+      ('wrong-target
+       (format "%s %s: expected %s (actual: %s)%s"
+               marker path target (or actual "?") suffix))
+      ('broken
+       (format "%s %s: broken -> %s (expected: %s)%s"
+               marker path (or actual "?") target suffix))
+      ((or 'untracked 'untracked-broken)
+       (format "%s %s -> %s%s" marker path (or actual target) suffix))
+      (_
+       (format "%s %s -> %s%s" marker path target suffix)))))
+
+(defun arch-links-format-diff (inspection &optional include-ok)
+  "Format INSPECTION plist as a human-reviewable drift diff string.
+When INCLUDE-OK is non-nil, include matching links."
+  (let* ((summary (plist-get inspection :summary))
+         (issues (plist-get inspection :issues))
+         (managed (plist-get inspection :managed))
+         (untracked (plist-get inspection :untracked))
+         (drifted (if include-ok
+                      managed
+                    (seq-remove (lambda (i) (eq (plist-get i :status) 'ok))
+                                managed)))
+         (lines (list (format "Links for %s on %s"
+                              (plist-get inspection :scope)
+                              (plist-get inspection :system))
+                      (format "Managed: %d | Untracked: %d | Issues: %d | Duplicates: %d"
+                              (plist-get summary :managed)
+                              (plist-get summary :untracked)
+                              (plist-get summary :issues)
+                              (plist-get summary :duplicates)))))
+    (when issues
+      (setq lines (append lines (list "" "Validation issues:")
+                          (seq-map (lambda (i)
+                                     (format "  ! [%s] %s"
+                                             (plist-get i :kind)
+                                             (plist-get i :message)))
+                                   issues))))
+    (when drifted
+      (setq lines (append lines (list "" "Managed links:")
+                          (seq-map (lambda (i)
+                                     (concat "  " (arch-links--format-drift-line i)))
+                                   drifted))))
+    (when untracked
+      (setq lines (append lines (list "" "Untracked symlinks:")
+                          (seq-map (lambda (i)
+                                     (concat "  " (arch-links--format-drift-line i)))
+                                   untracked))))
+    (string-join lines "\n")))
 
 ;;;; Symlink mutation & HITL plan generation
 
