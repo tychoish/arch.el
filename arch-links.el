@@ -483,7 +483,7 @@ Respects SCOPE and global ignore prefixes and SCOPE skip flags."
     (unless prefix
       (user-error "Scope %S has no prefix directory" (arch-link-scope-name scope)))
     (seq-do (lambda (entry)
-              (when-let* ((_ (arch-links--entry-for-system-p entry sys))
+              (when-let* (((arch-links--entry-for-system-p entry sys))
                           (norm (arch-links--normalize-def entry sys)))
                 (setf (map-elt managed (arch-link-def-path norm)) t)))
             (arch-link-scope-links scope))
@@ -713,7 +713,7 @@ and optional `:error'."
     (seq-do
      (lambda (info)
        (when-let* ((path (plist-get info :path))
-                   (_ (map-elt selected-set path)))
+                   ((map-elt selected-set path)))
          (let ((can-update (and allow-update (plist-get info :update))))
            (condition-case err
                (push (list :path path
@@ -747,8 +747,8 @@ and optional `:error'."
 (defun arch-links--apply-step ()
   "Apply the current `hitl-plan' step, suspending for sudo escalation."
   (let ((info hitl-plan-current-target))
-    (when-let* ((_ (plist-get info :sudo))
-                (_ (eq (hitl-plan-execution hitl-plan-current-plan) 'steps))
+    (when-let* (((plist-get info :sudo))
+                ((eq (hitl-plan-execution hitl-plan-current-plan) 'steps))
                 (action (if (eq (plist-get info :status) 'missing)
                             'create 'update)))
       (hitl-plan-suspend

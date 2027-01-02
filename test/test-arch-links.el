@@ -564,5 +564,41 @@
         (kill-buffer "*arch-links*"))
       (delete-directory dir t))))
 
+(ert-deftest arch-links-test/no-underscore-when-let-bindings ()
+  "Guard against `(_ expr)' in `*-let*' forms, which breaks Emacs 29.4."
+  (let* ((file (if (and (boundp 'test-helper-root) test-helper-root)
+                   (expand-file-name "arch-links.el" test-helper-root)
+                 (concat (file-name-sans-extension (locate-library "arch-links"))
+                         ".el")))
+         (forms nil)
+         (bad nil))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char (point-min))
+      (condition-case nil
+          (while t
+            (push (read (current-buffer)) forms))
+        (end-of-file nil)))
+    (let ((stack forms))
+      (while stack
+        (let ((form (pop stack)))
+          (when (consp form)
+            (when (and (memq (car form)
+                             '(when-let* if-let* and-let* when-let if-let))
+                       (consp (cdr form))
+                       (listp (cadr form)))
+              (let ((bindings (cadr form)))
+                (while (consp bindings)
+                  (let ((binding (pop bindings)))
+                    (when (and (consp binding)
+                               (eq (car binding) '_))
+                      (push (list (car form) binding) bad))))))
+            (let ((tail form))
+              (while (consp tail)
+                (let ((sub (pop tail)))
+                  (when (consp sub)
+                    (push sub stack)))))))))
+    (should-not (nreverse bad))))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here
