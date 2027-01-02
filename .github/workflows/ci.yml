@@ -30,8 +30,17 @@ jobs:
         with:
           elpaish: true
 
-      - name: Run Tests
-        uses: tychoish/elisp-ci@main
+      - name: Run ERT Tests with Coverage
+        uses: tychoish/elisp-ci/coverage@main
         with:
           elpaish: true
           load-paths: . test
+          report-format: "lcov"
+          output-file: "coverage/lcov.info"
+
+      - name: Upload Coverage to Codecov
+        uses: codecov/codecov-action@v5
+        if: ${{ !cancelled() }}
+        with:
+          files: coverage/lcov.info
+          fail_ci_if_error: false
