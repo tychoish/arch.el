@@ -574,6 +574,13 @@ When INCLUDE-OK is non-nil, include matching links."
 
 ;;;; Symlink mutation & HITL plan generation
 
+(defun arch-links--sudo-ensure-dir (dir)
+  "Ensure DIR exists using sudo when missing."
+  (unless (file-directory-p dir)
+    (let ((exit (call-process "sudo" nil nil nil "mkdir" "-p" "--" dir)))
+      (unless (zerop exit)
+        (error "sudo mkdir -p failed (%d) for %s" exit dir)))))
+
 (defun arch-links--apply-link (info &optional allow-update)
   "Create or update symlink described by status plist INFO.
 Returns `created', `updated', or `skipped'.
@@ -598,9 +605,11 @@ Signal a user error when the reviewed path has changed."
     (cond
      ((eq status 'missing)
       (if sudo
-          (let ((exit (call-process "sudo" nil nil nil "ln" "-sT" "--" target path)))
-            (unless (zerop exit)
-              (error "sudo ln -sT failed (%d) for %s" exit path)))
+          (progn
+            (arch-links--sudo-ensure-dir (file-name-directory path))
+            (let ((exit (call-process "sudo" nil nil nil "ln" "-sT" "--" target path)))
+              (unless (zerop exit)
+                (error "sudo ln -sT failed (%d) for %s" exit path))))
         (make-directory (file-name-directory path) t)
         (make-symbolic-link target path))
       'created)
@@ -629,10 +638,96 @@ When ALLOW-UPDATE is non-nil, replace `wrong-target' links flagged `:update'."
             (arch-links-report scope system))
     (nreverse results)))
 
+(defun arch-links-apply-selected (scope selected-paths &optional system allow-update)
+  "Apply reviewed changes for SELECTED-PATHS in SCOPE on SYSTEM.
+Refuses to run when duplicate destinations exist among SELECTED-PATHS.
+Returns a list of per-entry outcome plists with `:path', `:target',
+`:status', `:outcome' (`created', `updated', `skipped', or `error'),
+and optional `:error'."
+  (let* ((sys (or system (system-name)))
+         (expanded-selected (seq-map (lambda (p) (arch-links-expand-path p sys))
+                                     selected-paths))
+         (selected-set (map-into (seq-map (lambda (p) (cons p t)) expanded-selected)
+                                 '(hash-table :test equal)))
+         (inspection (arch-links-inspect scope sys))
+         (dups (seq-filter (lambda (i)
+                             (map-elt selected-set (plist-get i :path)))
+                           (plist-get inspection :duplicates)))
+         (outcomes nil))
+    (when dups
+      (user-error "Duplicate destinations in selection: %s"
+                  (string-join (seq-map (lambda (i) (plist-get i :path)) dups) ", ")))
+    (seq-do
+     (lambda (info)
+       (let ((path (plist-get info :path)))
+         (when (map-elt selected-set path)
+           (let ((can-update (and allow-update (plist-get info :update))))
+             (condition-case err
+                 (push (list :path path
+                             :target (plist-get info :target)
+                             :status (plist-get info :status)
+                             :outcome (arch-links--apply-link info can-update))
+                       outcomes)
+               (error
+                (push (list :path path
+                            :target (plist-get info :target)
+                            :status (plist-get info :status)
+                            :outcome 'error
+                            :error (error-message-string err))
+                      outcomes)))))))
+     (plist-get inspection :managed))
+    (nreverse outcomes)))
+
 (defun arch-links--format-target (target)
   "Format HITL target plist TARGET for display."
-  (cons (symbol-name (plist-get target :status))
-        (format "%s -> %s" (plist-get target :path) (plist-get target :target))))
+  (if (eq (plist-get target :kind) 'discover)
+      (cons "discover"
+            (format "%s (%s)"
+                    (plist-get target :scope)
+                    (or (plist-get target :prefix) "managed-only")))
+    (cons (symbol-name (plist-get target :status))
+          (format "%s -> %s%s"
+                  (plist-get target :path)
+                  (plist-get target :target)
+                  (if (plist-get target :sudo) " [sudo]" "")))))
+
+(defun arch-links--apply-step ()
+  "Apply the current `hitl-plan' step, suspending for sudo escalation."
+  (let ((info hitl-plan-current-target))
+    (when (and (plist-get info :sudo)
+               (eq (hitl-plan-execution hitl-plan-current-plan) 'steps))
+      (let ((action (if (eq (plist-get info :status) 'missing) 'create 'update)))
+        (hitl-plan-suspend
+         (list :kind 'sudo-escalation
+               :path (plist-get info :path)
+               :target (plist-get info :target)
+               :action action
+               :prompt (format "Escalate with sudo to %s %s -> %s?"
+                               action
+                               (plist-get info :path)
+                               (plist-get info :target))))))
+    (arch-links--apply-link info (plist-get info :update))))
+
+(defun arch-links--resume-step (approved)
+  "Resume a suspended privileged symlink step with APPROVED."
+  (if (not approved)
+      (hitl-plan-skip "Privilege escalation declined")
+    (let ((info hitl-plan-current-target))
+      (arch-links--apply-link info (plist-get info :update)))))
+
+(defun arch-links--run-discovery-step ()
+  "Execute a read-only discovery step and return its formatted diff."
+  (let* ((target hitl-plan-current-target)
+         (scope (arch-link-scope-create
+                 :name (plist-get target :scope)
+                 :system (plist-get target :system)
+                 :prefix (plist-get target :prefix)
+                 :links (plist-get target :links)
+                 :ignore-paths (plist-get target :ignore-paths)
+                 :ignore-targets (plist-get target :ignore-targets)
+                 :skip-missing-targets (plist-get target :skip-missing-targets)
+                 :skip-resolved-targets (plist-get target :skip-resolved-targets))))
+    (arch-links-format-diff (arch-links-inspect scope (plist-get target :system)))))
 
 (hitl-plan-register-domain 'arch-links
   :label "Managed Symlinks"
@@ -643,30 +738,92 @@ When ALLOW-UPDATE is non-nil, replace `wrong-target' links flagged `:update'."
   :key ?a
   :label "create or update symlink"
   :describe (lambda ()
-              (if (eq (plist-get hitl-plan-current-target :status) 'missing)
-                  "create"
-                "update"))
-  :apply (lambda ()
-           (arch-links--apply-link
-            hitl-plan-current-target
-            (plist-get hitl-plan-current-target :update))))
+              (let ((info hitl-plan-current-target))
+                (concat (if (eq (plist-get info :status) 'missing)
+                            "create" "update")
+                        (if (plist-get info :sudo) " (sudo)" ""))))
+  :apply #'arch-links--apply-step
+  :resume #'arch-links--resume-step)
+
+(hitl-plan-register-op 'arch-links 'discover
+  :key ?d
+  :label "discover and inspect symlinks"
+  :queueable t
+  :describe (lambda () "inspect drift")
+  :apply #'arch-links--run-discovery-step)
+
+(defun arch-links--actionable-p (info)
+  "Return non-nil when status plist INFO is safe to propose for application."
+  (let ((status (plist-get info :status)))
+    (or (eq status 'missing)
+        (and (eq status 'wrong-target)
+             (plist-get info :update)))))
 
 ;;;###autoload
-(defun arch-links-plan (scope &optional system)
-  "Generate a `hitl-plan' to create missing and update stale links in SCOPE."
+(defun arch-links-plan (scope &optional system selected-paths)
+  "Generate a `hitl-plan' to create missing and update stale links in SCOPE.
+When SELECTED-PATHS is non-nil, restrict the plan to those destinations.
+Uses ordered execution so privileged (`:sudo') links suspend for escalation."
   (let* ((sys (or system (system-name)))
-         (report (arch-links-report scope sys))
+         (inspection (arch-links-inspect scope sys))
+         (dups (plist-get inspection :duplicates))
+         (selected-set (when selected-paths
+                         (map-into (seq-map (lambda (p)
+                                              (cons (arch-links-expand-path p sys) t))
+                                            selected-paths)
+                                   '(hash-table :test equal))))
          (actionable (seq-filter (lambda (info)
-                                   (or (eq (plist-get info :status) 'missing)
-                                       (and (eq (plist-get info :status) 'wrong-target)
-                                            (plist-get info :update))))
-                                 report)))
+                                   (and (arch-links--actionable-p info)
+                                        (or (null selected-set)
+                                            (map-elt selected-set
+                                                     (plist-get info :path)))))
+                                 (plist-get inspection :managed))))
+    (when dups
+      (user-error "Cannot plan with duplicate destinations: %s"
+                  (string-join (seq-map (lambda (i) (plist-get i :path)) dups) ", ")))
     (hitl-plan-create
      :domain 'arch-links
+     :execution 'steps
      :description (format "Manage symlinks for %s on %s (%d action(s))"
                           (arch-link-scope-name scope) sys (length actionable))
+     :note (arch-links-format-diff inspection)
      :targets actionable
      :ops '(apply)
+     :metadata (list :scope (arch-link-scope-name scope)
+                     :system sys
+                     :prefix (arch-link-scope-prefix scope)))))
+
+;;;###autoload
+(defun arch-links-discovery-plan (scope &optional system)
+  "Generate a read-only `hitl-plan' to discover and inspect links in SCOPE."
+  (let* ((sys (or system (system-name)))
+         (serial-links (seq-map
+                        (lambda (entry)
+                          (let ((norm (arch-links--normalize-def entry sys)))
+                            (list :name (arch-link-def-name norm)
+                                  :path (arch-link-def-path norm)
+                                  :target (arch-link-def-target norm)
+                                  :update (arch-link-def-update norm)
+                                  :sudo (arch-link-def-sudo norm)
+                                  :system (arch-link-def-system norm))))
+                        (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
+                                    (arch-link-scope-links scope))))
+         (target (list :kind 'discover
+                       :scope (arch-link-scope-name scope)
+                       :system sys
+                       :prefix (arch-link-scope-prefix scope)
+                       :links serial-links
+                       :ignore-paths (arch-link-scope-ignore-paths scope)
+                       :ignore-targets (arch-link-scope-ignore-targets scope)
+                       :skip-missing-targets (arch-link-scope-skip-missing-targets scope)
+                       :skip-resolved-targets (arch-link-scope-skip-resolved-targets scope))))
+    (hitl-plan-create
+     :domain 'arch-links
+     :execution 'steps
+     :description (format "Discover symlinks for %s on %s"
+                          (arch-link-scope-name scope) sys)
+     :targets (list target)
+     :ops '(discover)
      :metadata (list :scope (arch-link-scope-name scope)
                      :system sys
                      :prefix (arch-link-scope-prefix scope)))))

@@ -335,5 +335,142 @@
             (should-not (string-match-p (regexp-quote other-host-link) diff))))
       (delete-directory dir t))))
 
+(ert-deftest arch-links-test/apply-selected-outcomes-and-idempotence ()
+  "Verify selected application, per-entry errors, idempotence, and duplicate guard."
+  (let* ((dir (make-temp-file "arch-links-apply-" t))
+         (target (expand-file-name "tgt" dir))
+         (keep-missing (expand-file-name "skip-me" dir))
+         (create-me (expand-file-name "create-me" dir))
+         (raced (expand-file-name "raced" dir)))
+    (unwind-protect
+        (progn
+          (write-region "data" nil target)
+          (let* ((scope (arch-link-scope-create
+                         :name 'apply-scope
+                         :links (list (list :name "a" :path create-me :target target)
+                                      (list :name "b" :path keep-missing :target target)
+                                      (list :name "c" :path raced :target target))))
+                 (outcomes (arch-links-apply-selected scope (list create-me) "local")))
+            (should (= 1 (length outcomes)))
+            (should (eq 'created (plist-get (car outcomes) :outcome)))
+            (should-not (file-symlink-p keep-missing))
+            ;; Rerunning on already-created link is idempotent (skipped).
+            (let ((rerun (arch-links-apply-selected scope (list create-me) "local")))
+              (should (eq 'skipped (plist-get (car rerun) :outcome)))))
+          ;; Per-entry failure does not abort sibling outcomes.
+          (write-region "occupied" nil raced)
+          (let* ((ok-link (expand-file-name "ok-after-err" dir))
+                 (sudo-fail (expand-file-name "sudo-fail" dir))
+                 (scope (arch-link-scope-create
+                         :name 'err-scope
+                         :links (list (list :name "bad" :path raced :target target :update t)
+                                      (list :name "fail" :path sudo-fail :target target :sudo t)
+                                      (list :name "good" :path ok-link :target target)))))
+            (cl-letf (((symbol-function 'call-process)
+                       (lambda (&rest _args) 1)))
+              (let ((outcomes (arch-links-apply-selected
+                               scope (list raced sudo-fail ok-link) "local" t)))
+                (should (= 3 (length outcomes)))
+                (should (eq 'skipped (plist-get (nth 0 outcomes) :outcome)))
+                (should (eq 'error (plist-get (nth 1 outcomes) :outcome)))
+                (should (string-match-p "sudo" (plist-get (nth 1 outcomes) :error)))
+                (should (eq 'created (plist-get (nth 2 outcomes) :outcome))))))
+          ;; Duplicate destinations refuse to run.
+          (let ((dup-scope (arch-link-scope-create
+                            :name 'dup
+                            :links (list (list :path create-me :target target)
+                                         (list :path create-me :target target)))))
+            (should-error (arch-links-apply-selected dup-scope (list create-me) "local")
+                          :type 'user-error)
+            (should-error (arch-links-plan dup-scope "local")
+                          :type 'user-error)))
+      (delete-directory dir t))))
+
+(ert-deftest arch-links-test/sudo-plan-escalation-paths ()
+  "Verify privileged HITL steps suspend, handle refusal, approve, recheck, and fail."
+  (let* ((dir (make-temp-file "arch-links-sudo-" t))
+         (hitl-plan-directory dir)
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (target (expand-file-name "tgt" dir))
+         (dest (expand-file-name "priv/sub/link" dir))
+         (calls nil))
+    (unwind-protect
+        (progn
+          (write-region "data" nil target)
+          (let ((scope (arch-link-scope-create
+                        :name 'sudo-scope
+                        :links (list (list :name "priv" :path dest :target target :sudo t)))))
+            ;; 1. Declining escalation skips without invoking sudo.
+            (cl-letf (((symbol-function 'call-process)
+                       (lambda (&rest args) (push args calls) 0)))
+              (let ((plan (arch-links-plan scope "local")))
+                (hitl-plan-execute plan)
+                (let ((step (car (hitl-plan-steps plan))))
+                  (should (eq 'waiting (hitl-plan-step-status step)))
+                  (should (eq 'sudo-escalation
+                              (plist-get (hitl-plan-step-request step) :kind)))
+                  (hitl-plan-resolve-step plan (hitl-plan-step-id step) nil "tester")
+                  (hitl-plan-execute plan)
+                  (should (eq 'skipped (hitl-plan-step-status step)))
+                  (should (null calls)))))
+            ;; 2. Approving escalation calls sudo mkdir -p then sudo ln -sT.
+            (setq calls nil)
+            (cl-letf (((symbol-function 'call-process)
+                       (lambda (&rest args) (push args calls) 0)))
+              (let ((plan (arch-links-plan scope "local")))
+                (hitl-plan-execute plan)
+                (let ((step (car (hitl-plan-steps plan))))
+                  (hitl-plan-resolve-step plan (hitl-plan-step-id step) t "tester")
+                  (hitl-plan-execute plan)
+                  (should (eq 'done (hitl-plan-step-status step)))
+                  (should (= 2 (length calls)))
+                  (should (equal (nth 4 (cadr calls)) "mkdir"))
+                  (should (equal (nth 4 (car calls)) "ln")))))
+            ;; 3. Non-zero sudo exit fails step clearly.
+            (cl-letf (((symbol-function 'call-process)
+                       (lambda (&rest _args) 1)))
+              (let ((plan (arch-links-plan scope "local")))
+                (hitl-plan-execute plan)
+                (let ((step (car (hitl-plan-steps plan))))
+                  (hitl-plan-resolve-step plan (hitl-plan-step-id step) t "tester")
+                  (hitl-plan-execute plan)
+                  (should (eq 'failed (hitl-plan-step-status step)))
+                  (should (string-match-p "sudo" (hitl-plan-step-message step))))))
+            ;; 4. Race during escalation wait refuses overwrite without calling sudo.
+            (setq calls nil)
+            (cl-letf (((symbol-function 'call-process)
+                       (lambda (&rest args) (push args calls) 0)))
+              (let ((plan (arch-links-plan scope "local")))
+                (hitl-plan-execute plan)
+                (make-directory (file-name-directory dest) t)
+                (write-region "raced-file" nil dest)
+                (let ((step (car (hitl-plan-steps plan))))
+                  (hitl-plan-resolve-step plan (hitl-plan-step-id step) t "tester")
+                  (hitl-plan-execute plan)
+                  (should (eq 'failed (hitl-plan-step-status step)))
+                  (should (null calls)))))))
+      (delete-directory dir t))))
+
+(ert-deftest arch-links-test/discovery-plan-is-read-only ()
+  "Verify discovery HITL plan inspects without mutating filesystem."
+  (let* ((dir (make-temp-file "arch-links-disco-plan-" t))
+         (hitl-plan-directory dir)
+         (hitl-plan--store (make-hash-table :test #'equal))
+         (target (expand-file-name "tgt" dir))
+         (missing (expand-file-name "missing" dir)))
+    (unwind-protect
+        (progn
+          (write-region "x" nil target)
+          (let* ((scope (arch-link-scope-create
+                         :name 'disco-scope
+                         :prefix dir
+                         :links (list (list :name "m" :path missing :target target))))
+                 (plan (arch-links-discovery-plan scope "local")))
+            (hitl-plan-execute plan)
+            (should (eq 'done (hitl-plan-step-status (car (hitl-plan-steps plan)))))
+            (should-not (file-symlink-p missing))
+            (should-not (file-exists-p missing))))
+      (delete-directory dir t))))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here
