@@ -339,6 +339,52 @@ Invoke =M-x arch-dispatch= to view all top-level operations in an ergonomic popu
 - *Upgrade groups*: ~P~ (Configured packages), ~G~ (Select package group)
 - *ELPA*: ~el~ (List ELPA packages), ~ep~ (Install bootstrap packages), ~eu~ (Upgrade ELPA packages), ~eg~ (Upgrade ELPA group), ~ec~ (Clean stale ELPA packages)
 
+** Symlink Management (~arch-links~)
+:PROPERTIES:
+:CUSTOM_ID: arch-links
+:END:
+
+~arch-links~ provides host-aware declarative symlink configuration, read-only
+drift inspection, and reviewed reconciliation via ~hitl-plan~.
+
+Configure common links in ~arch-links-common-links~, host-specific links in
+~arch-links-host-links~ (alist keyed by hostname), scopes in
+~arch-links-scopes~, or point ~arch-links-config-file~ at a declarative
+=.eld= plist (for example =~/garen/links.eld=).  Paths and targets expand
+~{{hostname}}~ and ~~~; relative targets are resolved against the symlink's
+directory and flagged during validation.
+
+- =M-x arch-links-status=: Open the read-only =*arch-links*= buffer showing
+  managed drift, validation issues (duplicates, relative targets, missing
+  targets, privileged paths without ~:sudo~), and untracked symlinks.
+- =M-x arch-links-review=: Generate an ordered ~hitl-plan~ for safe missing
+  links and wrong-target entries explicitly flagged ~:update~.  Existing
+  regular files and conflicting symlinks are never overwritten automatically.
+  Privileged (~:sudo t~) steps suspend with a ~sudo-escalation~ request before
+  running ~sudo mkdir -p~ and ~sudo ln~, and recheck path/target state upon
+  resume.
+- =M-x arch-links-discover=: Open a read-only ~hitl-plan~ running discovery
+  with path/target ignore prefixes and optional ~skip-missing-targets~ /
+  ~skip-resolved-targets~ flags.
+- =arch-links-import-sardis-yaml= / =arch-links-write-config=: Import Sardis
+  YAML link configurations into a reviewable =.eld= file.  Duplicate expanded
+  destinations, relative targets, and privileged entries are withheld for
+  review instead of silently resolved or auto-migrated.  Credential files
+  (such as =~/.authinfo=) are referenced by path only; file contents are never
+  read or logged.
+
+Differences from Sardis:
+- Sardis's ~managed~ YAML block is ignored due to a Go struct tag typo
+  (~manged~) and empty expansion slice; ~arch-links~ reports it as unused.
+- Sardis's ~Resolve~ silently keeps the last duplicate destination;
+  ~arch-links~ reports duplicates and refuses to plan or apply them.
+- Sardis's ~CreateLinkJob~ creates at ~Path~ (not ~Path/Name~), deletes
+  ~Path/Name~ on update, and calls ~mkdir~ on ~dir(Target)~; ~arch-links~
+  manages ~Path~ directly and creates ~dir(Path)~.
+- Sardis's ~tryAbsPath~ leaves relative discovery targets raw due to an
+  inverted error check; ~arch-links~ resolves relative targets against each
+  link's directory.
+
 ** MCPkit Service (~arch-mcp~)
 :PROPERTIES:
 :CUSTOM_ID: arch-mcp-service
