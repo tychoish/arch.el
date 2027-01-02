@@ -147,5 +147,104 @@
               (should (equal "replacement" (buffer-string))))))
       (delete-directory dir t))))
 
+(ert-deftest arch-links-test/model-config-and-validation ()
+  "Verify common/host config loading, expansion, and validation issues."
+  (let* ((dir (make-temp-file "arch-links-model-" t))
+         (cfg-file (expand-file-name "links.eld" dir))
+         (existing (expand-file-name "exists" dir))
+         (missing (expand-file-name "nope" dir)))
+    (unwind-protect
+        (progn
+          (write-region "ok" nil existing)
+          (with-temp-file cfg-file
+            (prin1
+             `(:common ((:name "shared"
+                         :path ,(expand-file-name "{{hostname}}.conf" dir)
+                         :target ,existing)
+                        (:name "dup-a"
+                         :path ,(expand-file-name "dup" dir)
+                         :target ,existing)
+                        (:name "rel"
+                         :path ,(expand-file-name "sub/link" dir)
+                         :target "rel-target")
+                        (:name "priv"
+                         :path "/usr/local/bin/example-tool"
+                         :target ,existing))
+               :hosts (("alpha"
+                        . ((:name "dup-b"
+                            :path ,(expand-file-name "dup" dir)
+                            :target ,missing)
+                           (:name "alpha-only"
+                            :path ,(expand-file-name "only-alpha" dir)
+                            :target ,existing)))
+                       ("beta"
+                        . ((:name "beta-only"
+                            :path ,(expand-file-name "only-beta" dir)
+                            :target ,existing))))
+               :discovery (:search (,dir) :skip-missing-targets t))
+             (current-buffer)))
+          (let* ((cfg (arch-links-load-config cfg-file))
+                 (alpha-scope (arch-links-effective-scope "alpha" cfg))
+                 (beta-scope (arch-links-effective-scope "beta" cfg))
+                 (alpha-issues (arch-links-validate cfg "alpha" t))
+                 (beta-issues (arch-links-validate cfg "beta" t)))
+            (should (arch-link-scope-skip-missing-targets alpha-scope))
+            (should (= 6 (length (arch-link-scope-links alpha-scope))))
+            (should (= 5 (length (arch-link-scope-links beta-scope))))
+            ;; Duplicate conflict detected on alpha, not beta
+            (let ((dup (seq-find (lambda (i) (eq (plist-get i :kind) 'duplicate-destination))
+                                 alpha-issues)))
+              (should dup)
+              (should (plist-get dup :conflict))
+              (should (= 2 (length (plist-get dup :entries)))))
+            (should-not (seq-find (lambda (i) (eq (plist-get i :kind) 'duplicate-destination))
+                                  beta-issues))
+            ;; Relative target detected and expanded against link directory
+            (should (seq-find (lambda (i) (eq (plist-get i :kind) 'relative-target))
+                              alpha-issues))
+            (let ((rel-norm (arch-links--normalize-def
+                             (list :path (expand-file-name "sub/link" dir)
+                                   :target "rel-target")
+                             "alpha")))
+              (should (equal (arch-link-def-target rel-norm)
+                             (expand-file-name "sub/rel-target" dir))))
+            ;; Missing target and privileged destination without :sudo
+            (should (seq-find (lambda (i) (eq (plist-get i :kind) 'missing-target))
+                              alpha-issues))
+            (should (seq-find (lambda (i) (eq (plist-get i :kind) 'privileged-destination))
+                              alpha-issues))
+            ;; Hostname substitution expanded
+            (let ((shared (arch-links--normalize-def
+                           (car (plist-get cfg :common)) "alpha")))
+              (should (equal (arch-link-def-path shared)
+                             (expand-file-name "alpha.conf" dir))))
+            ;; Invalid def reported without aborting validation
+            (let ((bad-issues (arch-links-validate '((:path "" :target "/x") bad-entry)
+                                                   "alpha")))
+              (should (= 2 (length bad-issues)))
+              (should (seq-every-p (lambda (i) (eq (plist-get i :kind) 'invalid-def))
+                                   bad-issues)))))
+      (delete-directory dir t))))
+
+(ert-deftest arch-links-test/validate-system-filtered-duplicates ()
+  "Entries targeting different hosts do not conflict on the same destination."
+  (let ((entries (list (arch-link-def-create
+                        :name "a" :path "/tmp/shared" :target "/tmp/ta" :system "host-a")
+                       (arch-link-def-create
+                        :name "b" :path "/tmp/shared" :target "/tmp/tb" :system "host-b"))))
+    (should-not (arch-links-validate entries "host-a"))
+    (should-not (arch-links-validate entries "host-b"))))
+
+(ert-deftest arch-links-test/prefix-match-respects-system ()
+  "Prefix matching passes SYSTEM through hostname expansion."
+  (should (arch-links--prefix-match-p
+           "/tmp/otherhost/cache/item"
+           '("/tmp/{{hostname}}/cache/")
+           "otherhost"))
+  (should-not (arch-links--prefix-match-p
+               "/tmp/otherhost/cache/item"
+               '("/tmp/{{hostname}}/cache/")
+               "thishost")))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here

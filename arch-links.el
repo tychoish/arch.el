@@ -36,16 +36,38 @@
 (cl-defstruct (arch-link-scope (:constructor arch-link-scope-create))
   "A group selected by system name and searched under a path prefix.
 Explicitly declared links are managed at their declared paths."
-  name           ; scope identifier string or symbol
-  system         ; hostname string (nil matches all systems)
-  prefix         ; directory tree prefix for selection and discovery
-  links          ; list of `arch-link-def' structs or (PATH . TARGET) conses
-  ignore-paths   ; path prefixes skipped during untracked discovery
-  ignore-targets) ; target prefixes skipped during untracked discovery
+  name                 ; scope identifier string or symbol
+  system               ; hostname string (nil matches all systems)
+  prefix               ; directory tree prefix for selection and discovery
+  links                ; list of `arch-link-def', plist, or (PATH . TARGET)
+  ignore-paths         ; path prefixes skipped during untracked discovery
+  ignore-targets       ; target prefixes skipped during untracked discovery
+  skip-missing-targets ; non-nil skips dangling links during discovery
+  skip-resolved-targets) ; non-nil skips resolved links during discovery
 
 (defcustom arch-links-scopes nil
   "List of `arch-link-scope' structs configuring managed symlinks."
   :type '(repeat sexp)
+  :group 'arch)
+
+(defcustom arch-links-common-links nil
+  "List of managed symlink entries applied on all hosts.
+Each entry is an `arch-link-def', a plist with `:path' and `:target',
+or a `(PATH . TARGET)' cons cell."
+  :type '(repeat sexp)
+  :group 'arch)
+
+(defcustom arch-links-host-links nil
+  "Alist mapping hostname strings to lists of host-specific link entries.
+Entries accept the same forms as `arch-links-common-links'."
+  :type '(alist :key-type string :value-type (repeat sexp))
+  :group 'arch)
+
+(defcustom arch-links-config-file nil
+  "Optional path to a declarative `.eld' symlink configuration file.
+The file holds a single Lisp plist with optional keys `:common',
+`:hosts', `:scopes', and `:discovery'."
+  :type '(choice (const :tag "None" nil) file)
   :group 'arch)
 
 (defcustom arch-links-ignore-path-prefixes nil
@@ -58,6 +80,11 @@ Explicitly declared links are managed at their declared paths."
   :type '(repeat string)
   :group 'arch)
 
+(defconst arch-links--privileged-prefixes
+  '("/etc/" "/usr/" "/opt/" "/var/" "/boot/" "/lib/" "/lib64/"
+    "/sbin/" "/bin/" "/root/")
+  "Absolute path prefixes typically requiring elevated privileges.")
+
 ;;;; Path expansion & normalization
 
 (defun arch-links-expand-path (path &optional system)
@@ -66,32 +93,234 @@ Explicitly declared links are managed at their declared paths."
     (expand-file-name
      (replace-regexp-in-string "{{hostname}}" host path t t))))
 
-(defun arch-links--prefix-match-p (path prefixes)
+(defun arch-links--subst-hostname (path &optional system)
+  "Replace `{{hostname}}' in PATH with SYSTEM (default `system-name')."
+  (replace-regexp-in-string "{{hostname}}" (or system (system-name)) path t t))
+
+(defun arch-links--privileged-path-p (path)
+  "Return non-nil when expanded PATH falls under a privileged system prefix."
+  (seq-some (lambda (prefix) (string-prefix-p prefix path))
+            arch-links--privileged-prefixes))
+
+(defun arch-links--entry-raw-target (entry)
+  "Return the unexpanded target string from ENTRY, or nil if invalid."
+  (cond
+   ((arch-link-def-p entry) (arch-link-def-target entry))
+   ((and (consp entry) (stringp (car entry)) (stringp (cdr entry)))
+    (cdr entry))
+   ((and (plistp entry) (stringp (plist-get entry :target)))
+    (plist-get entry :target))
+   (t nil)))
+
+(defun arch-links--entry-system (entry)
+  "Return the optional hostname restriction from ENTRY."
+  (cond
+   ((arch-link-def-p entry) (arch-link-def-system entry))
+   ((plistp entry) (plist-get entry :system))
+   (t nil)))
+
+(defun arch-links--entry-for-system-p (entry system)
+  "Return non-nil when ENTRY applies to SYSTEM."
+  (let ((entry-sys (arch-links--entry-system entry)))
+    (or (null entry-sys) (equal entry-sys system))))
+
+(defun arch-links--relative-target-p (raw-target &optional system)
+  "Return non-nil when RAW-TARGET is relative after hostname substitution."
+  (when (stringp raw-target)
+    (not (file-name-absolute-p (arch-links--subst-hostname raw-target system)))))
+
+(defun arch-links--expand-target (raw-target expanded-path &optional system)
+  "Expand RAW-TARGET for SYSTEM, resolving relative paths against EXPANDED-PATH."
+  (let ((subst (arch-links--subst-hostname raw-target system)))
+    (if (file-name-absolute-p subst)
+        (expand-file-name subst)
+      (expand-file-name subst (file-name-directory expanded-path)))))
+
+(defun arch-links--prefix-match-p (path prefixes &optional system)
   "Return non-nil when PATH starts with any expanded prefix in PREFIXES.
+SYSTEM overrides `system-name' during `{{hostname}}' expansion.
 Matching compares strings and does not require a path component boundary."
   (seq-some (lambda (prefix)
-              (string-prefix-p (arch-links-expand-path prefix) path))
+              (string-prefix-p (arch-links-expand-path prefix system) path))
             prefixes))
 
+(defun arch-links--non-empty-string-p (value)
+  "Return non-nil when VALUE is a non-empty string."
+  (and (stringp value) (not (string-empty-p value))))
+
 (defun arch-links--normalize-def (entry &optional system)
-  "Normalize ENTRY (struct or (PATH . TARGET) cons) to an `arch-link-def'."
-  (cond
-   ((arch-link-def-p entry)
-    (let ((path (arch-links-expand-path (arch-link-def-path entry) system))
-          (target (arch-links-expand-path (arch-link-def-target entry) system)))
-      (arch-link-def-create
-       :name (or (arch-link-def-name entry) path)
-       :path path
-       :target target
-       :update (arch-link-def-update entry)
-       :sudo (arch-link-def-sudo entry)
-       :system (arch-link-def-system entry))))
-   ((and (consp entry) (stringp (car entry)) (stringp (cdr entry)))
-    (let ((path (arch-links-expand-path (car entry) system))
-          (target (arch-links-expand-path (cdr entry) system)))
-      (arch-link-def-create :name path :path path :target target)))
-   (t
-    (user-error "Invalid symlink definition: %S" entry))))
+  "Normalize ENTRY to an `arch-link-def' for SYSTEM.
+Accepts an `arch-link-def', a plist (`:path'/`:target'), or `(PATH . TARGET)'."
+  (pcase entry
+    ((pred arch-link-def-p)
+     (let ((raw-path (arch-link-def-path entry))
+           (raw-target (arch-link-def-target entry)))
+       (unless (and (arch-links--non-empty-string-p raw-path)
+                    (arch-links--non-empty-string-p raw-target))
+         (user-error "Invalid symlink definition (empty path or target): %S" entry))
+       (let* ((path (arch-links-expand-path raw-path system))
+              (target (arch-links--expand-target raw-target path system)))
+         (arch-link-def-create
+          :name (or (arch-link-def-name entry) path)
+          :path path
+          :target target
+          :update (arch-link-def-update entry)
+          :sudo (arch-link-def-sudo entry)
+          :system (arch-link-def-system entry)))))
+    ((and `(,raw-path . ,raw-target)
+          (guard (and (arch-links--non-empty-string-p raw-path)
+                      (arch-links--non-empty-string-p raw-target))))
+     (let* ((path (arch-links-expand-path raw-path system))
+            (target (arch-links--expand-target raw-target path system)))
+       (arch-link-def-create :name path :path path :target target)))
+    ((and (pred plistp)
+          (guard (and (arch-links--non-empty-string-p (plist-get entry :path))
+                      (arch-links--non-empty-string-p (plist-get entry :target)))))
+     (let* ((path (arch-links-expand-path (plist-get entry :path) system))
+            (target (arch-links--expand-target
+                     (plist-get entry :target) path system)))
+       (arch-link-def-create
+        :name (or (plist-get entry :name) path)
+        :path path
+        :target target
+        :update (plist-get entry :update)
+        :sudo (plist-get entry :sudo)
+        :system (plist-get entry :system))))
+    (_
+     (user-error "Invalid symlink definition: %S" entry))))
+
+(defun arch-links-load-config (&optional file)
+  "Safely read a declarative symlink configuration plist from FILE.
+Defaults to `arch-links-config-file'.  Uses `read' without evaluating code."
+  (let ((path (expand-file-name
+               (or file arch-links-config-file
+                   (user-error "No arch-links configuration file configured")))))
+    (unless (file-readable-p path)
+      (user-error "Symlink configuration file is not readable: %s" path))
+    (let ((data (with-temp-buffer
+                  (insert-file-contents path)
+                  (goto-char (point-min))
+                  (read (current-buffer)))))
+      (unless (plistp data)
+        (user-error "Symlink configuration in %s must be a plist" path))
+      data)))
+
+(defun arch-links--config-links (config system)
+  "Return combined common and SYSTEM-specific entries from CONFIG."
+  (let* ((common (if config
+                     (plist-get config :common)
+                   arch-links-common-links))
+         (hosts (if config
+                    (plist-get config :hosts)
+                  arch-links-host-links))
+         (host-entries (cdr (assoc system hosts)))
+         (scopes (if config
+                     (plist-get config :scopes)
+                   (arch-links-active-scopes system)))
+         (scope-links (seq-mapcat
+                       (lambda (scope)
+                         (when (arch-links--scope-matches-p scope system)
+                           (arch-link-scope-links scope)))
+                       scopes)))
+    (seq-filter (lambda (entry) (arch-links--entry-for-system-p entry system))
+                (append common host-entries scope-links))))
+
+(defun arch-links-effective-scope (&optional system config)
+  "Build a merged `arch-link-scope' for SYSTEM from CONFIG or customs.
+When CONFIG is nil, reads `arch-links-common-links', `arch-links-host-links',
+and active entries in `arch-links-scopes'."
+  (let* ((sys (or system (system-name)))
+         (disco (plist-get config :discovery))
+         (search (plist-get disco :search))
+         (prefix (cond
+                  ((stringp search) search)
+                  ((car-safe search) (car search))
+                  (t nil)))
+         (links (arch-links--config-links config sys)))
+    (arch-link-scope-create
+     :name (intern (format "effective-%s" sys))
+     :system sys
+     :prefix prefix
+     :links links
+     :ignore-paths (plist-get disco :ignore-path-prefixes)
+     :ignore-targets (plist-get disco :ignore-target-prefixes)
+     :skip-missing-targets (plist-get disco :skip-missing-targets)
+     :skip-resolved-targets (plist-get disco :skip-resolved-targets))))
+
+(defun arch-links-validate (target &optional system check-fs)
+  "Validate TARGET (scope, config plist, or link list) for SYSTEM.
+When CHECK-FS is non-nil, verify expanded targets exist on disk.
+Returns a list of issue plists with `:kind', `:message', and context keys.
+Issue kinds: `invalid-def', `duplicate-destination', `relative-target',
+`missing-target', and `privileged-destination'."
+  (let* ((sys (or system (system-name)))
+         (entries (cond
+                   ((arch-link-scope-p target)
+                    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
+                                (arch-link-scope-links target)))
+                   ((and (plistp target)
+                         (or (plist-member target :common)
+                             (plist-member target :hosts)
+                             (plist-member target :scopes)))
+                    (arch-links--config-links target sys))
+                   ((listp target)
+                    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
+                                target))
+                   (t (user-error "Invalid validation target: %S" target))))
+         (by-path (make-hash-table :test #'equal))
+         (issues nil))
+    (seq-do
+     (lambda (entry)
+       (condition-case err
+           (let* ((norm (arch-links--normalize-def entry sys))
+                  (path (arch-link-def-path norm))
+                  (tgt (arch-link-def-target norm))
+                  (raw-tgt (arch-links--entry-raw-target entry)))
+             (push norm (map-elt by-path path))
+             (when (arch-links--relative-target-p raw-tgt sys)
+               (push (list :kind 'relative-target
+                           :path path
+                           :target tgt
+                           :raw-target raw-tgt
+                           :message (format "Relative target %S for %s"
+                                            raw-tgt path))
+                     issues))
+             (when (and check-fs (not (file-exists-p tgt)))
+               (push (list :kind 'missing-target
+                           :path path
+                           :target tgt
+                           :message (format "Missing target %s for %s" tgt path))
+                     issues))
+             (when (and (arch-links--privileged-path-p path)
+                        (not (arch-link-def-sudo norm)))
+               (push (list :kind 'privileged-destination
+                           :path path
+                           :target tgt
+                           :message (format "Privileged path %s lacks :sudo" path))
+                     issues)))
+         (user-error
+          (push (list :kind 'invalid-def
+                      :entry entry
+                      :message (error-message-string err))
+                issues))))
+     entries)
+    (map-do
+     (lambda (path defs)
+       (when (> (length defs) 1)
+         (let* ((ordered (nreverse defs))
+                (targets (seq-uniq (seq-map #'arch-link-def-target ordered)
+                                   #'equal))
+                (conflict (> (length targets) 1)))
+           (push (list :kind 'duplicate-destination
+                       :path path
+                       :entries ordered
+                       :conflict conflict
+                       :message (format "Duplicate destination %s (%d entries%s)"
+                                        path (length ordered)
+                                        (if conflict ", conflicting targets" "")))
+                 issues))))
+     by-path)
+    (nreverse issues)))
 
 (defun arch-links--scope-matches-p (scope system &optional prefix)
   "Return non-nil when SCOPE applies to SYSTEM and optional PREFIX."
