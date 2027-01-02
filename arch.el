@@ -52,6 +52,10 @@
 (autoload 'arch-daemons-debian-restarts "arch-daemons")
 (autoload 'arch-daemons-restart-affected "arch-daemons" nil t)
 (autoload 'arch-maintain-system "arch-updates" nil t)
+(autoload 'arch-links-status "arch-links" nil t)
+(autoload 'arch-links-review "arch-links" nil t)
+(autoload 'arch-links-discover "arch-links" nil t)
+(autoload 'arch-links-import-sardis-yaml "arch-links")
 (autoload 'arch-mcp-start "arch-mcp" nil t)
 
 ;;; Backend protocol

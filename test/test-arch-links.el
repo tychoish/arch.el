@@ -472,5 +472,97 @@
             (should-not (file-exists-p missing))))
       (delete-directory dir t))))
 
+(ert-deftest arch-links-test/import-sardis-yaml-and-write-config ()
+  "Verify Sardis import separates duplicates/privileged/relative and adds authinfo."
+  (let* ((dir (make-temp-file "arch-links-import-" t))
+         (yaml-file (expand-file-name "sardis.yaml" dir))
+         (out-file (expand-file-name "links.eld" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file yaml-file
+            (insert
+             "system:\n"
+             "  links:\n"
+             "    discovery:\n"
+             "      search: ['~/']\n"
+             "      skip_missing_targets: true\n"
+             "      ignore_path_prefixes:\n"
+             "        - '~/.cache/'\n"
+             "    managed:\n"
+             "      - name: conf-emacs-dir\n"
+             "    links:\n"
+             "      - name: gitconfig\n"
+             "        path: ~/.gitconfig\n"
+             "        target: ~/garen/configs/gitconfig\n"
+             "      - name: host-cfg\n"
+             "        path: ~/.alacritty.local.toml\n"
+             "        target: ~/garen/configs/alacritty.{{hostname}}.toml\n"
+             "      - name: dup1\n"
+             "        path: ~/.stumpwmrc\n"
+             "        target: ~/garen/stumpwm/init.lisp\n"
+             "      - name: dup2\n"
+             "        path: ~/.stumpwmrc\n"
+             "        target: ~/garen/stumpwm/init.lisp\n"
+             "      - name: priv-sudo\n"
+             "        path: /usr/local/bin/hugo\n"
+             "        target: ~/src/hugo/hugo\n"
+             "        sudo: true\n"
+             "      - name: priv-implicit\n"
+             "        path: /usr/local/bin/sardis\n"
+             "        target: ~/src/sardis/build/sardis\n"
+             "      - name: rel\n"
+             "        path: /tmp/sardis/sardis\n"
+             "        target: build/sardis\n"))
+          (let ((report (arch-links-import-sardis-yaml yaml-file "testhost" t)))
+            ;; Common includes gitconfig, host-cfg, and authinfo only.
+            (should (= 3 (length (plist-get report :common))))
+            (should (seq-some (lambda (e) (equal (plist-get e :path) "~/.authinfo"))
+                              (plist-get report :common)))
+            ;; Duplicates withheld and reported.
+            (should (= 1 (length (plist-get report :duplicates))))
+            (should (equal (plist-get (car (plist-get report :duplicates)) :path)
+                           (expand-file-name "~/.stumpwmrc")))
+            (should-not (plist-get (car (plist-get report :duplicates)) :conflict))
+            ;; Privileged (explicit and implicit) withheld into privileged-review.
+            (should (= 2 (length (plist-get report :privileged-review))))
+            ;; Relative target withheld.
+            (should (= 1 (length (plist-get report :relative-targets))))
+            ;; Hostname templates tracked.
+            (should (= 1 (length (plist-get report :hostname-templates))))
+            ;; Unused managed trees preserved.
+            (should (plist-get report :managed-trees))
+            ;; Discovery skip flag preserved.
+            (should (plist-get (plist-get report :discovery) :skip-missing-targets))
+            ;; Written .eld reloads cleanly and keeps privileged links inactive.
+            (arch-links-write-config report out-file)
+            (let* ((loaded (arch-links-load-config out-file))
+                   (scope (arch-links-effective-scope "testhost" loaded)))
+              (should (= 3 (length (arch-link-scope-links scope))))
+              (should-not (arch-links-validate loaded "testhost")))))
+      (delete-directory dir t))))
+
+(ert-deftest arch-links-test/status-mode-renders-buffer ()
+  "Verify `arch-links-status' renders read-only status buffer."
+  (let* ((dir (make-temp-file "arch-links-ui-" t))
+         (target (expand-file-name "tgt" dir))
+         (missing (expand-file-name "miss" dir)))
+    (unwind-protect
+        (progn
+          (write-region "x" nil target)
+          (let ((scope (arch-link-scope-create
+                        :name 'ui-scope
+                        :prefix dir
+                        :links (list (list :name "m" :path missing :target target)))))
+            (cl-letf (((symbol-function 'pop-to-buffer) (lambda (b) b)))
+              (arch-links-status scope "local")
+              (with-current-buffer "*arch-links*"
+                (should (derived-mode-p 'arch-links-status-mode))
+                (should buffer-read-only)
+                (should (string-match-p "Links for ui-scope on local" (buffer-string)))
+                (should (string-match-p (regexp-quote missing) (buffer-string)))))))
+      (when (get-buffer "*arch-links*")
+        (kill-buffer "*arch-links*"))
+      (delete-directory dir t))))
+
 (provide 'test-arch-links)
 ;;; test-arch-links.el ends here

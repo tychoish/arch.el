@@ -3,7 +3,7 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (hitl "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (hitl "0.1.0") (yaml "0.5.0"))
 ;; Keywords: tools, files, arch
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -23,6 +23,8 @@
 (require 'seq)
 (require 'subr-x)
 (require 'hitl-plan)
+(require 'hitl-plan-ui)
+(require 'yaml)
 
 (cl-defstruct (arch-link-def (:constructor arch-link-def-create))
   "A single managed symlink definition."
@@ -827,6 +829,254 @@ Uses ordered execution so privileged (`:sudo') links suspend for escalation."
      :metadata (list :scope (arch-link-scope-name scope)
                      :system sys
                      :prefix (arch-link-scope-prefix scope)))))
+
+;;;; Sardis YAML migration & interactive UI
+
+(defun arch-links--yaml-get (alist key)
+  "Look up symbol or string KEY in YAML-parsed ALIST."
+  (cdr (or (assq key alist) (assoc (symbol-name key) alist))))
+
+(defun arch-links--plist-from-yaml-entry (entry)
+  "Convert a YAML-parsed link alist ENTRY into a declarative link plist.
+Preserves only path metadata; never reads target file contents."
+  (let* ((name (arch-links--yaml-get entry 'name))
+         (path (arch-links--yaml-get entry 'path))
+         (target (arch-links--yaml-get entry 'target))
+         (sudo (arch-links--yaml-get entry 'sudo))
+         (update (arch-links--yaml-get entry 'update))
+         (plist (list :name name :path path :target target)))
+    (when update (setq plist (plist-put plist :update t)))
+    (when sudo (setq plist (plist-put plist :sudo t)))
+    plist))
+
+(defun arch-links--import-discovery (disco-alist)
+  "Convert YAML discovery alist DISCO-ALIST into a declarative plist."
+  (when disco-alist
+    (let ((plist nil))
+      (when-let* ((search (arch-links--yaml-get disco-alist 'search)))
+        (setq plist (plist-put plist :search search)))
+      (when-let* ((ip (arch-links--yaml-get disco-alist 'ignore_path_prefixes)))
+        (setq plist (plist-put plist :ignore-path-prefixes ip)))
+      (when-let* ((it (arch-links--yaml-get disco-alist 'ignore_target_prefixes)))
+        (setq plist (plist-put plist :ignore-target-prefixes it)))
+      (when (arch-links--yaml-get disco-alist 'skip_missing_targets)
+        (setq plist (plist-put plist :skip-missing-targets t)))
+      (when (arch-links--yaml-get disco-alist 'skip_resolved_targets)
+        (setq plist (plist-put plist :skip-resolved-targets t)))
+      plist)))
+
+(defun arch-links--group-import-entries (raw-entries sys)
+  "Partition RAW-ENTRIES for SYS into common, duplicates, relative, privileged.
+Returns a plist with `:common', `:duplicates', `:duplicate-names',
+`:relative-targets', `:privileged', and `:hostname-templates'."
+  (let ((by-path (make-hash-table :test #'equal))
+        (by-name (make-hash-table :test #'equal))
+        (common nil)
+        (duplicates nil)
+        (dup-names nil)
+        (relative nil)
+        (privileged nil)
+        (templates nil))
+    (seq-do
+     (lambda (plist)
+       (let* ((raw-path (plist-get plist :path))
+              (raw-tgt (plist-get plist :target))
+              (name (plist-get plist :name))
+              (exp-path (and (arch-links--non-empty-string-p raw-path)
+                             (arch-links-expand-path raw-path sys))))
+         (when exp-path
+           (push plist (map-elt by-path exp-path)))
+         (when (arch-links--non-empty-string-p name)
+           (push plist (map-elt by-name name)))
+         (when (or (and (stringp raw-path) (string-match-p "{{hostname}}" raw-path))
+                   (and (stringp raw-tgt) (string-match-p "{{hostname}}" raw-tgt)))
+           (push plist templates))))
+     raw-entries)
+    (map-do
+     (lambda (exp-path entries)
+       (let ((ordered (nreverse entries)))
+         (cond
+          ((> (length ordered) 1)
+           (let* ((targets (seq-uniq
+                            (seq-map (lambda (e)
+                                       (arch-links--expand-target
+                                        (plist-get e :target) exp-path sys))
+                                     ordered)
+                            #'equal))
+                  (conflict (> (length targets) 1)))
+             (push (list :path exp-path :conflict conflict :entries ordered)
+                   duplicates)))
+          (t
+           (let* ((entry (car ordered))
+                  (raw-tgt (plist-get entry :target)))
+             (cond
+              ((or (plist-get entry :sudo)
+                   (arch-links--privileged-path-p exp-path))
+               (push entry privileged))
+              ((arch-links--relative-target-p raw-tgt sys)
+               (push entry relative))
+              (t
+               (push entry common))))))))
+     by-path)
+    (map-do
+     (lambda (name entries)
+       (when (> (length entries) 1)
+         (push (list :name name :count (length entries)) dup-names)))
+     by-name)
+    (list :common (nreverse common)
+          :duplicates (nreverse duplicates)
+          :duplicate-names (nreverse dup-names)
+          :relative-targets (nreverse relative)
+          :privileged (nreverse privileged)
+          :hostname-templates (nreverse templates))))
+
+;;;###autoload
+(defun arch-links-import-sardis-yaml (yaml-file &optional system include-authinfo)
+  "Import Sardis YAML-FILE into a reviewable migration report plist.
+Never silently picks a duplicate destination or migrates privileged links
+into active `:common'.  When INCLUDE-AUTHINFO is non-nil, adds the
+`~/.authinfo' -> `~/garen/configs/authinfo' mapping without reading files."
+  (let* ((sys (or system (system-name)))
+         (content (with-temp-buffer
+                    (insert-file-contents (expand-file-name yaml-file))
+                    (buffer-string)))
+         (parsed (yaml-parse-string content
+                                    :object-type 'alist
+                                    :sequence-type 'list
+                                    :null-object nil
+                                    :false-object nil))
+         (sys-node (arch-links--yaml-get parsed 'system))
+         (links-node (arch-links--yaml-get sys-node 'links))
+         (raw-entries (seq-map #'arch-links--plist-from-yaml-entry
+                               (arch-links--yaml-get links-node 'links)))
+         (grouped (arch-links--group-import-entries raw-entries sys))
+         (common (plist-get grouped :common))
+         (disco (arch-links--import-discovery
+                 (arch-links--yaml-get links-node 'discovery)))
+         (managed (arch-links--yaml-get links-node 'managed)))
+    (when (and include-authinfo
+               (not (seq-some (lambda (e)
+                                (equal (arch-links-expand-path (plist-get e :path) sys)
+                                       (expand-file-name "~/.authinfo")))
+                              common)))
+      (setq common (append common
+                           (list (list :name "authinfo"
+                                       :path "~/.authinfo"
+                                       :target "~/garen/configs/authinfo")))))
+    (list :source (expand-file-name yaml-file)
+          :system sys
+          :common common
+          :hosts nil
+          :discovery disco
+          :privileged-review (plist-get grouped :privileged)
+          :duplicates (plist-get grouped :duplicates)
+          :duplicate-names (plist-get grouped :duplicate-names)
+          :relative-targets (plist-get grouped :relative-targets)
+          :hostname-templates (plist-get grouped :hostname-templates)
+          :managed-trees managed)))
+
+(defun arch-links-write-config (report output-file)
+  "Write a reviewable declarative `.eld' config from import REPORT to OUTPUT-FILE.
+Privileged links, duplicates, and relative targets are kept out of `:common'."
+  (let* ((dest (expand-file-name output-file))
+         (data (list :common (plist-get report :common)
+                     :hosts (plist-get report :hosts)
+                     :discovery (plist-get report :discovery)
+                     :privileged-review (plist-get report :privileged-review)))
+         (print-level nil)
+         (print-length nil))
+    (make-directory (file-name-directory dest) t)
+    (with-temp-file dest
+      (insert ";;; links.eld --- Declarative symlink configuration -*- lisp-data -*-\n")
+      (insert ";; Imported from Sardis for review. Do not store credential contents here.\n")
+      (insert (format ";; Source: %s\n" (or (plist-get report :source) "manual")))
+      (insert (format ";; Common entries: %d | Privileged (review only): %d\n"
+                      (length (plist-get report :common))
+                      (length (plist-get report :privileged-review))))
+      (insert (format ";; Duplicates withheld: %d | Relative targets withheld: %d\n"
+                      (length (plist-get report :duplicates))
+                      (length (plist-get report :relative-targets))))
+      (when (plist-get report :managed-trees)
+        (insert (format ";; Unused Sardis managed trees: %S\n"
+                        (plist-get report :managed-trees))))
+      (dolist (dup (plist-get report :duplicates))
+        (insert (format ";; DUPLICATE%s: %s (%d entries)\n"
+                        (if (plist-get dup :conflict) " [CONFLICT]" "")
+                        (plist-get dup :path)
+                        (length (plist-get dup :entries)))))
+      (dolist (rel (plist-get report :relative-targets))
+        (insert (format ";; RELATIVE TARGET: %s -> %s\n"
+                        (plist-get rel :path) (plist-get rel :target))))
+      (insert "\n")
+      (pp data (current-buffer)))
+    dest))
+
+(defvar-local arch-links--buffer-scope nil
+  "Scope displayed in the current `arch-links-status-mode' buffer.")
+
+(defvar-local arch-links--buffer-system nil
+  "System name displayed in the current `arch-links-status-mode' buffer.")
+
+(defun arch-links--resolve-active-scope (&optional scope system)
+  "Return SCOPE, or load the effective scope for SYSTEM from config/customs."
+  (or scope
+      (let ((cfg (when (and arch-links-config-file
+                            (file-readable-p (expand-file-name arch-links-config-file)))
+                   (arch-links-load-config arch-links-config-file))))
+        (arch-links-effective-scope system cfg))))
+
+(defvar-keymap arch-links-status-mode-map
+  :parent special-mode-map
+  "g" #'arch-links-status-refresh
+  "p" #'arch-links-review
+  "d" #'arch-links-discover
+  "q" #'quit-window)
+
+(define-derived-mode arch-links-status-mode special-mode "Arch-Links"
+  "Major mode for inspecting managed symlink drift and validation issues."
+  (setq-local truncate-lines t))
+
+(defun arch-links-status-refresh ()
+  "Refresh the current `arch-links-status-mode' buffer."
+  (interactive)
+  (let* ((scope (arch-links--resolve-active-scope
+                 arch-links--buffer-scope arch-links--buffer-system))
+         (sys (or arch-links--buffer-system (system-name)))
+         (insp (arch-links-inspect scope sys))
+         (inhibit-read-only t))
+    (erase-buffer)
+    (insert (arch-links-format-diff insp t) "\n")
+    (goto-char (point-min))))
+
+;;;###autoload
+(defun arch-links-status (&optional scope system)
+  "Display managed symlink status and drift report for SCOPE on SYSTEM."
+  (interactive)
+  (let ((buf (get-buffer-create "*arch-links*"))
+        (resolved (arch-links--resolve-active-scope scope system))
+        (sys (or system (system-name))))
+    (with-current-buffer buf
+      (arch-links-status-mode)
+      (setq arch-links--buffer-scope resolved
+            arch-links--buffer-system sys)
+      (arch-links-status-refresh))
+    (pop-to-buffer buf)))
+
+;;;###autoload
+(defun arch-links-review (&optional scope system)
+  "Build and open a `hitl-plan' review buffer for symlink changes."
+  (interactive)
+  (let* ((resolved (arch-links--resolve-active-scope scope system))
+         (plan (arch-links-plan resolved system)))
+    (pop-to-buffer (hitl-plan-review plan nil))))
+
+;;;###autoload
+(defun arch-links-discover (&optional scope system)
+  "Build and open a read-only `hitl-plan' for symlink discovery."
+  (interactive)
+  (let* ((resolved (arch-links--resolve-active-scope scope system))
+         (plan (arch-links-discovery-plan resolved system)))
+    (pop-to-buffer (hitl-plan-review plan nil))))
 
 (provide 'arch-links)
 ;;; arch-links.el ends here
