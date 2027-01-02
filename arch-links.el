@@ -3,7 +3,6 @@
 ;; Author: sam kleinman <sam@tychoish.com>
 ;; Maintainer: sam kleinman <sam@tychoish.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (hitl "0.1.0") (yaml "0.5.0"))
 ;; Keywords: tools, files, arch
 ;; URL: https://github.com/tychoish/arch.el
 
@@ -87,16 +86,27 @@ The file holds a single Lisp plist with optional keys `:common',
     "/sbin/" "/bin/" "/root/")
   "Absolute path prefixes typically requiring elevated privileges.")
 
+(defconst arch-links--status-markers
+  '((missing . "+")
+    (wrong-target . "~")
+    (broken . "!")
+    (conflict . "X")
+    (missing-target . "?")
+    (untracked . "U")
+    (untracked-broken . "D"))
+  "Alist mapping symlink status symbols to compact diff marker strings.")
+
 ;;;; Path expansion & normalization
 
 (defun arch-links-expand-path (path &optional system)
-  "Expand `{{hostname}}' using SYSTEM (default `system-name') and `~' in PATH."
+  "Expand `{{hostname}}' using SYSTEM (default function `system-name') in PATH.
+Also expands leading `~' via `expand-file-name'."
   (let ((host (or system (system-name))))
     (expand-file-name
      (replace-regexp-in-string "{{hostname}}" host path t t))))
 
 (defun arch-links--subst-hostname (path &optional system)
-  "Replace `{{hostname}}' in PATH with SYSTEM (default `system-name')."
+  "Replace `{{hostname}}' in PATH with SYSTEM (default function `system-name')."
   (replace-regexp-in-string "{{hostname}}" (or system (system-name)) path t t))
 
 (defun arch-links--privileged-path-p (path)
@@ -127,7 +137,7 @@ The file holds a single Lisp plist with optional keys `:common',
     (or (null entry-sys) (equal entry-sys system))))
 
 (defun arch-links--relative-target-p (raw-target &optional system)
-  "Return non-nil when RAW-TARGET is relative after hostname substitution."
+  "Return non-nil when RAW-TARGET is relative for SYSTEM."
   (when (stringp raw-target)
     (not (file-name-absolute-p (arch-links--subst-hostname raw-target system)))))
 
@@ -140,7 +150,7 @@ The file holds a single Lisp plist with optional keys `:common',
 
 (defun arch-links--prefix-match-p (path prefixes &optional system)
   "Return non-nil when PATH starts with any expanded prefix in PREFIXES.
-SYSTEM overrides `system-name' during `{{hostname}}' expansion.
+SYSTEM overrides function `system-name' during `{{hostname}}' expansion.
 Matching compares strings and does not require a path component boundary."
   (seq-some (lambda (prefix)
               (string-prefix-p (arch-links-expand-path prefix system) path))
@@ -208,7 +218,7 @@ Defaults to `arch-links-config-file'.  Uses `read' without evaluating code."
       data)))
 
 (defun arch-links--config-links (config system)
-  "Return combined common and SYSTEM-specific entries from CONFIG."
+  "Return combined common and host-specific entries from CONFIG for SYSTEM."
   (let* ((common (if config
                      (plist-get config :common)
                    arch-links-common-links))
@@ -227,17 +237,21 @@ Defaults to `arch-links-config-file'.  Uses `read' without evaluating code."
     (seq-filter (lambda (entry) (arch-links--entry-for-system-p entry system))
                 (append common host-entries scope-links))))
 
+(defun arch-links--extract-search-prefix (disco)
+  "Return the primary search directory string from discovery plist DISCO."
+  (let ((search (plist-get disco :search)))
+    (cond
+     ((stringp search) search)
+     ((car-safe search) (car search))
+     (t nil))))
+
 (defun arch-links-effective-scope (&optional system config)
   "Build a merged `arch-link-scope' for SYSTEM from CONFIG or customs.
 When CONFIG is nil, reads `arch-links-common-links', `arch-links-host-links',
 and active entries in `arch-links-scopes'."
   (let* ((sys (or system (system-name)))
          (disco (plist-get config :discovery))
-         (search (plist-get disco :search))
-         (prefix (cond
-                  ((stringp search) search)
-                  ((car-safe search) (car search))
-                  (t nil)))
+         (prefix (arch-links--extract-search-prefix disco))
          (links (arch-links--config-links config sys)))
     (arch-link-scope-create
      :name (intern (format "effective-%s" sys))
@@ -249,6 +263,22 @@ and active entries in `arch-links-scopes'."
      :skip-missing-targets (plist-get disco :skip-missing-targets)
      :skip-resolved-targets (plist-get disco :skip-resolved-targets))))
 
+(defun arch-links--validation-entries (target sys)
+  "Extract link entries from validation TARGET filtered for host SYS."
+  (cond
+   ((arch-link-scope-p target)
+    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
+                (arch-link-scope-links target)))
+   ((and (plistp target)
+         (or (plist-member target :common)
+             (plist-member target :hosts)
+             (plist-member target :scopes)))
+    (arch-links--config-links target sys))
+   ((listp target)
+    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
+                target))
+   (t (user-error "Invalid validation target: %S" target))))
+
 (defun arch-links-validate (target &optional system check-fs)
   "Validate TARGET (scope, config plist, or link list) for SYSTEM.
 When CHECK-FS is non-nil, verify expanded targets exist on disk.
@@ -256,19 +286,7 @@ Returns a list of issue plists with `:kind', `:message', and context keys.
 Issue kinds: `invalid-def', `duplicate-destination', `relative-target',
 `missing-target', and `privileged-destination'."
   (let* ((sys (or system (system-name)))
-         (entries (cond
-                   ((arch-link-scope-p target)
-                    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
-                                (arch-link-scope-links target)))
-                   ((and (plistp target)
-                         (or (plist-member target :common)
-                             (plist-member target :hosts)
-                             (plist-member target :scopes)))
-                    (arch-links--config-links target sys))
-                   ((listp target)
-                    (seq-filter (lambda (e) (arch-links--entry-for-system-p e sys))
-                                target))
-                   (t (user-error "Invalid validation target: %S" target))))
+         (entries (arch-links--validation-entries target sys))
          (by-path (make-hash-table :test #'equal))
          (issues nil))
     (seq-do
@@ -380,11 +398,27 @@ Keys: `:name', `:path', `:target', `:actual', `:status', `:update', `:sudo',
           :update (arch-link-def-update norm)
           :sudo (arch-link-def-sudo norm))))
 
-(defun arch-links--collect-symlinks
-    (dir ignore-paths ignore-targets &optional system skip-missing skip-resolved)
+(defun arch-links--symlink-record
+    (entry sym ignore-targets system skip-missing skip-resolved)
+  "Return a discovery record plist for symlink ENTRY pointing to SYM, or nil.
+Skips entries matching IGNORE-TARGETS for SYSTEM or SKIP-MISSING/SKIP-RESOLVED."
+  (let* ((resolved (expand-file-name sym (file-name-directory entry)))
+         (exists (file-exists-p resolved)))
+    (unless (or (arch-links--prefix-match-p resolved ignore-targets system)
+                (and skip-missing (not exists))
+                (and skip-resolved exists))
+      (list :path entry
+            :actual resolved
+            :raw-target sym
+            :relative-p (not (file-name-absolute-p sym))
+            :exists exists))))
+
+(cl-defun arch-links--collect-symlinks
+    (dir ignore-paths ignore-targets &key system skip-missing skip-resolved)
   "Recursively collect symlink records under DIR respecting filters.
+Skips paths in IGNORE-PATHS and targets in IGNORE-TARGETS for SYSTEM.
 Resolves relative targets against each symlink's own directory.
-Optional SKIP-MISSING and SKIP-RESOLVED omit broken or resolved links."
+When SKIP-MISSING or SKIP-RESOLVED is non-nil, omits matching links."
   (let ((result nil)
         (stack (list (expand-file-name dir))))
     (while stack
@@ -394,27 +428,18 @@ Optional SKIP-MISSING and SKIP-RESOLVED omit broken or resolved links."
                              (directory-files cur t directory-files-no-dot-files-regexp t)
                            (file-error nil)))
             (unless (arch-links--prefix-match-p entry ignore-paths system)
-              (let ((sym (file-symlink-p entry)))
-                (cond
-                 (sym
-                  (let* ((resolved (expand-file-name sym (file-name-directory entry)))
-                         (exists (file-exists-p resolved))
-                         (ignored (or (arch-links--prefix-match-p resolved ignore-targets system)
-                                      (and skip-missing (not exists))
-                                      (and skip-resolved exists))))
-                    (unless ignored
-                      (push (list :path entry
-                                  :actual resolved
-                                  :raw-target sym
-                                  :relative-p (not (file-name-absolute-p sym))
-                                  :exists exists)
-                            result))))
-                 ((file-directory-p entry)
-                  (push entry stack)))))))))
+              (if-let* ((sym (file-symlink-p entry)))
+                  (when-let* ((rec (arch-links--symlink-record
+                                    entry sym ignore-targets system
+                                    skip-missing skip-resolved)))
+                    (push rec result))
+                (when (file-directory-p entry)
+                  (push entry stack))))))))
     (nreverse result)))
 
 (defun arch-links-find-untracked (scope &optional system)
   "Find symlinks under SCOPE's prefix not declared in SCOPE's links.
+Uses SYSTEM (default function `system-name') for path expansion.
 Respects SCOPE and global ignore prefixes and SCOPE skip flags."
   (let* ((sys (or system (system-name)))
          (prefix (arch-link-scope-prefix scope))
@@ -432,9 +457,10 @@ Respects SCOPE and global ignore prefixes and SCOPE skip flags."
             (arch-link-scope-links scope))
     (let ((found (arch-links--collect-symlinks
                   (arch-links-expand-path prefix sys)
-                  ignore-paths ignore-targets sys
-                  (arch-link-scope-skip-missing-targets scope)
-                  (arch-link-scope-skip-resolved-targets scope)))
+                  ignore-paths ignore-targets
+                  :system sys
+                  :skip-missing (arch-link-scope-skip-missing-targets scope)
+                  :skip-resolved (arch-link-scope-skip-resolved-targets scope)))
           (untracked nil))
       (seq-do (lambda (rec)
                 (let ((path (plist-get rec :path))
@@ -454,7 +480,7 @@ Respects SCOPE and global ignore prefixes and SCOPE skip flags."
       (nreverse untracked))))
 
 (defun arch-links-report (scope &optional system)
-  "Return a combined status report for managed and untracked links in SCOPE."
+  "Return a combined status report for SCOPE on SYSTEM."
   (let* ((sys (or system (system-name)))
          (managed (seq-map (lambda (entry)
                              (arch-links-check-link entry sys))
@@ -509,15 +535,7 @@ Returns a plist with `:scope', `:system', `:managed', `:untracked',
          (path (plist-get info :path))
          (target (plist-get info :target))
          (actual (plist-get info :actual))
-         (marker (pcase status
-                   ('missing "+")
-                   ('wrong-target "~")
-                   ('broken "!")
-                   ('conflict "X")
-                   ('missing-target "?")
-                   ('untracked "U")
-                   ('untracked-broken "D")
-                   (_ "=")))
+         (marker (or (map-elt arch-links--status-markers status) "="))
          (flags (string-join
                  (delq nil (list (when (plist-get info :sudo) "sudo")
                                  (when (plist-get info :update) "update")
@@ -581,10 +599,11 @@ When INCLUDE-OK is non-nil, include matching links."
   (unless (file-directory-p dir)
     (let ((exit (call-process "sudo" nil nil nil "mkdir" "-p" "--" dir)))
       (unless (zerop exit)
-        (error "sudo mkdir -p failed (%d) for %s" exit dir)))))
+        (error "Sudo mkdir -p failed (%d) for %s" exit dir)))))
 
 (defun arch-links--apply-link (info &optional allow-update)
   "Create or update symlink described by status plist INFO.
+When ALLOW-UPDATE is non-nil, replace reviewed `wrong-target' links.
 Returns `created', `updated', or `skipped'.
 Signal a user error when the reviewed path has changed."
   (let ((path (plist-get info :path))
@@ -611,7 +630,7 @@ Signal a user error when the reviewed path has changed."
             (arch-links--sudo-ensure-dir (file-name-directory path))
             (let ((exit (call-process "sudo" nil nil nil "ln" "-sT" "--" target path)))
               (unless (zerop exit)
-                (error "sudo ln -sT failed (%d) for %s" exit path))))
+                (error "Sudo ln -sT failed (%d) for %s" exit path))))
         (make-directory (file-name-directory path) t)
         (make-symbolic-link target path))
       'created)
@@ -619,7 +638,7 @@ Signal a user error when the reviewed path has changed."
       (if sudo
           (let ((exit (call-process "sudo" nil nil nil "ln" "-sfnT" "--" target path)))
             (unless (zerop exit)
-              (error "sudo ln -sfnT failed (%d) for %s" exit path)))
+              (error "Sudo ln -sfnT failed (%d) for %s" exit path)))
         (delete-file path)
         (make-symbolic-link target path))
       'updated)
@@ -763,7 +782,7 @@ and optional `:error'."
 
 ;;;###autoload
 (defun arch-links-plan (scope &optional system selected-paths)
-  "Generate a `hitl-plan' to create missing and update stale links in SCOPE.
+  "Generate a `hitl-plan' for missing and updatable links in SCOPE on SYSTEM.
 When SELECTED-PATHS is non-nil, restrict the plan to those destinations.
 Uses ordered execution so privileged (`:sudo') links suspend for escalation."
   (let* ((sys (or system (system-name)))
@@ -797,7 +816,7 @@ Uses ordered execution so privileged (`:sudo') links suspend for escalation."
 
 ;;;###autoload
 (defun arch-links-discovery-plan (scope &optional system)
-  "Generate a read-only `hitl-plan' to discover and inspect links in SCOPE."
+  "Generate a read-only `hitl-plan' to inspect links in SCOPE on SYSTEM."
   (let* ((sys (or system (system-name)))
          (serial-links (seq-map
                         (lambda (entry)
@@ -895,6 +914,9 @@ Returns a plist with `:common', `:duplicates', `:duplicate-names',
     (map-do
      (lambda (exp-path entries)
        (let ((ordered (nreverse entries)))
+         (dolist (entry ordered)
+           (when (arch-links--relative-target-p (plist-get entry :target) sys)
+             (push entry relative)))
          (cond
           ((> (length ordered) 1)
            (let* ((targets (seq-uniq
@@ -914,7 +936,7 @@ Returns a plist with `:common', `:duplicates', `:duplicate-names',
                    (arch-links--privileged-path-p exp-path))
                (push entry privileged))
               ((arch-links--relative-target-p raw-tgt sys)
-               (push entry relative))
+               nil)
               (t
                (push entry common))))))))
      by-path)
@@ -932,7 +954,7 @@ Returns a plist with `:common', `:duplicates', `:duplicate-names',
 
 ;;;###autoload
 (defun arch-links-import-sardis-yaml (yaml-file &optional system include-authinfo)
-  "Import Sardis YAML-FILE into a reviewable migration report plist.
+  "Import Sardis YAML-FILE for SYSTEM into a reviewable migration report plist.
 Never silently picks a duplicate destination or migrates privileged links
 into active `:common'.  When INCLUDE-AUTHINFO is non-nil, adds the
 `~/.authinfo' -> `~/garen/configs/authinfo' mapping without reading files."
@@ -1064,7 +1086,7 @@ Privileged links, duplicates, and relative targets are kept out of `:common'."
 
 ;;;###autoload
 (defun arch-links-review (&optional scope system)
-  "Build and open a `hitl-plan' review buffer for symlink changes."
+  "Build and open a `hitl-plan' review buffer for SCOPE on SYSTEM."
   (interactive)
   (let* ((resolved (arch-links--resolve-active-scope scope system))
          (plan (arch-links-plan resolved system)))
@@ -1072,7 +1094,7 @@ Privileged links, duplicates, and relative targets are kept out of `:common'."
 
 ;;;###autoload
 (defun arch-links-discover (&optional scope system)
-  "Build and open a read-only `hitl-plan' for symlink discovery."
+  "Build and open a read-only `hitl-plan' to discover SCOPE on SYSTEM."
   (interactive)
   (let* ((resolved (arch-links--resolve-active-scope scope system))
          (plan (arch-links-discovery-plan resolved system)))
